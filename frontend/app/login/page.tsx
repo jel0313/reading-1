@@ -1,54 +1,76 @@
 "use client";
+/**
+ * ログイン画面。2段階に分かれる:
+ *   ① メール＋パスワード → 2FA 無効ならログイン完了
+ *   ② 2FA 有効なら mfa_token が返る → 認証アプリの 6 桁コード（またはリカバリーコード）を入力
+ */
 import { Suspense, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { api, type TokenOut } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
-import { ErrorMessage } from "@/components/ErrorMessage";
+import { ErrorMessage, useAction } from "@/components/ui";
 
 function LoginForm() {
-  const { login } = useAuth();
+  const { login, completeLogin } = useAuth();
   const router = useRouter();
   const expired = useSearchParams().get("expired");
-  const [email, setEmail] = useState("alice@example.com");
+  const [email, setEmail] = useState("carol@example.com");
   const [password, setPassword] = useState("Password123");
-  const [error, setError] = useState<unknown>(null);
-  const [busy, setBusy] = useState(false);
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const { error, run, busy } = useAction();
 
-  async function onSubmit(e: React.FormEvent) {
+  const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await login(email, password);
-      router.push("/projects");
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusy(false);
-    }
-  }
+    run(async () => {
+      const r = await login(email, password);
+      if (r.mfaToken) setMfaToken(r.mfaToken);
+      else router.push("/");
+    });
+  };
+
+  const submitMfa = (e: React.FormEvent) => {
+    e.preventDefault();
+    run(async () => {
+      const t = await api<TokenOut>("/auth/login/mfa", { method: "POST", body: { mfa_token: mfaToken, code } });
+      await completeLogin(t.access_token!);
+      router.push("/");
+    });
+  };
+
+  const oauth = () => run(async () => {
+    const r = await api<{ authorize_url: string }>("/auth/oauth/mock/start", { query: { redirect_uri: `${location.origin}/oauth/callback` } });
+    window.location.href = r.authorize_url;
+  });
 
   return (
     <div className="card narrow">
       <h1>ログイン</h1>
-      {expired && <div className="info">セッションの有効期限が切れました。再度ログインしてください。</div>}
+      {expired && <div className="alert info">セッションの有効期限が切れました。もう一度ログインしてください。</div>}
       <ErrorMessage error={error} />
-      <form onSubmit={onSubmit}>
-        <label>メールアドレス<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="username" /></label>
-        <label>パスワード<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" /></label>
-        <button disabled={busy}>{busy ? "送信中…" : "ログイン"}</button>
-      </form>
-      <p className="muted">サンプル: alice@example.com / bob@example.com / admin@example.com（Password123）</p>
-      <p><Link href="/register">新規登録はこちら</Link></p>
+      {!mfaToken ? (
+        <>
+          <form className="stack" onSubmit={submit}>
+            <label>メールアドレス<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required /></label>
+            <label>パスワード<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
+            <button disabled={busy}>ログイン</button>
+          </form>
+          <button className="secondary wide" onClick={oauth}>モック Google でログイン（OAuth + PKCE）</button>
+          <p className="muted small">サンプル: carol（購入者）/ alice・bob（出店者）/ admin（管理者）@example.com、パスワード Password123</p>
+          <p><Link href="/forgot-password">パスワードを忘れた</Link> ・ <Link href="/register">新規登録</Link></p>
+        </>
+      ) : (
+        <form className="stack" onSubmit={submitMfa}>
+          <p>認証アプリに表示されている 6 桁のコード、またはリカバリーコードを入力してください。</p>
+          <input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="one-time-code" inputMode="numeric" autoFocus required />
+          <button disabled={busy}>確認</button>
+        </form>
+      )}
     </div>
   );
 }
 
-export default function LoginPage() {
-  // useSearchParams を使うコンポーネントは Suspense で囲む（Next.js の要件）
-  return (
-    <Suspense>
-      <LoginForm />
-    </Suspense>
-  );
+export default function Page() {
+  return <Suspense><LoginForm /></Suspense>;
 }

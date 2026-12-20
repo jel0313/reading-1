@@ -1,14 +1,13 @@
 """
-リクエストごとの値（リクエスト ID）を保持する contextvars。
+リクエストごとの値（request_id 等）を保持する contextvars。
 
-【学習ポイント】
-- async では 1 スレッドで複数リクエストが同時に進むので、グローバル変数は使えない。
-- contextvars は「今処理中のリクエスト（タスク）専用の変数」を作れる仕組み。
-- これでログ出力やエラーレスポンスから、引数で渡さなくても request_id を参照できる。
+async では 1 スレッドで複数リクエストが同時進行するので、グローバル変数は使えない。
+contextvars は「今処理中のタスク専用の変数」を作る仕組み。
 """
 from contextvars import ContextVar
 
 request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
+route_var: ContextVar[str] = ContextVar("route", default="-")
 
 
 def get_request_id() -> str:

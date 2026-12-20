@@ -1,41 +1,107 @@
+# ============================================================
 # 起動:  docker compose up --build
-#   フロント: http://localhost:3000   API仕様書: http://localhost:8000/docs
-# サンプルデータ投入:  docker compose exec backend python -m scripts.seed
+#   ストア       : http://localhost          （Nginx 経由。ここから使う）
+#   API 仕様書   : http://localhost/docs
+#   メール       : http://localhost:8025     （Mailpit。確認メール・注文メールが届く）
+#   ファイル     : http://localhost:9001     （MinIO コンソール minioadmin / minioadmin）
+#   メトリクス   : http://localhost:9090     （Prometheus）
+#   トレース     : http://localhost:16686    （Jaeger）
+# サンプルデータ: docker compose exec api python -m scripts.seed
+#
+#   ブラウザ → Nginx ─┬─ /api, /docs, WebSocket ─→ api（FastAPI）           ─┬→ PostgreSQL
+#                     └─ それ以外 ──────────────→ frontend（Next.js）         ├→ Redis
+#                                       worker（ジョブ・Outbox）─────────────┼→ MinIO
+#                                                                              └→ Mailpit
+# ============================================================
+x-backend-env: &backend-env
+  ENV: development
+  DATABASE_URL: postgresql://app:app@db:5432/shop
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me-0123456789abcdef}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff}
+  PUBLIC_BASE_URL: http://localhost
+  API_BASE_URL: http://api:8000            # ワーカーが MockPay の Webhook を送る宛先（コンテナ内ネットワーク）
+  CORS_ORIGINS: http://localhost
+  ALLOWED_HOSTS: localhost,127.0.0.1,api,nginx
+  COOKIE_SECURE: "false"                   # HTTPS 化したら true に
+  STORAGE_BACKEND: s3
+  S3_ENDPOINT_URL: http://minio:9000
+  S3_PUBLIC_ENDPOINT_URL: http://localhost:9000
+  MAIL_BACKEND: smtp
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  METRICS_ALLOWED_IPS: 172.16.0.0/12,127.0.0.1/32   # Docker ネットワーク内（Prometheus）からのみ
+
 services:
   db:
     image: postgres:16
-    environment:
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: app        # 学習用。本番では必ず強いパスワードを secrets で渡す
-      POSTGRES_DB: taskboard
-    ports: ["5432:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: shop }
     volumes: [db-data:/var/lib/postgresql/data]
-    healthcheck:                    # DB が「接続を受け付けられる」まで backend の起動を待たせる
-      test: ["CMD-SHELL", "pg_isready -U app -d taskboard"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
+    ports: ["5432:5432"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U app -d shop"], interval: 2s, timeout: 3s, retries: 30 }
 
-  backend:
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment: { MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: minioadmin }
+    volumes: [minio-data:/data]
+    ports: ["9000:9000", "9001:9001"]
+
+  minio-init:  # バケットを作る使い捨てコンテナ
+    image: minio/mc
+    depends_on: [minio]
+    entrypoint: >
+      sh -c "until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 1; done;
+             mc mb -p local/marketplace"
+
+  mailpit:
+    image: axllent/mailpit
+    ports: ["8025:8025", "1025:1025"]
+
+  api:
     build: ./backend
-    environment:
-      ENV: development
-      DATABASE_URL: postgresql://app:app@db:5432/taskboard
-      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
-      COOKIE_SECURE: "false"
-      CORS_ORIGINS: http://localhost:3000
-      ALLOWED_HOSTS: localhost,127.0.0.1,backend
-    ports: ["8000:8000"]
+    environment: *backend-env
     depends_on:
       db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports: ["8000:8000"]
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"], interval: 10s, retries: 10 }
+
+  worker:
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    environment: *backend-env
+    depends_on:
+      api: { condition: service_healthy }   # マイグレーション完了を待つ
+    stop_grace_period: 30s                  # SIGTERM 後、実行中のジョブを終える猶予
 
   frontend:
-    build:
-      context: ./frontend
-      args:
-        BACKEND_URL: http://backend:8000   # Next.js の rewrites の転送先（ビルド時に埋め込まれる）
-    ports: ["3000:3000"]
-    depends_on: [backend]
+    build: { context: ./frontend, args: { BACKEND_URL: "http://api:8000" } }
+    depends_on: [api]
+
+  nginx:
+    image: nginx:1.27
+    volumes: ["./infra/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["80:80"]
+    depends_on: [api, frontend]
+
+  prometheus:
+    image: prom/prometheus
+    volumes: ["./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    environment: { COLLECTOR_OTLP_ENABLED: "true" }
+    ports: ["16686:16686"]
 
 volumes:
   db-data:
+  minio-data:

@@ -1,46 +1,48 @@
 """
-パスワードハッシュ・パスワードポリシー・JWT・リフレッシュトークンの処理。
+暗号まわりの部品集。
 
-【使っているライブラリ】
-- bcrypt : パスワードを「元に戻せない＆わざと遅い」ハッシュにする。DB が漏れても平文が分からない。
-- PyJWT  : JWT（JSON Web Token）の作成と検証。
-- secrets: 暗号学的に安全な乱数（random モジュールは予測可能なので秘密値には使わない）。
-- hashlib: リフレッシュトークンを DB に保存する前に SHA-256 でハッシュ化する。
+| 関数 | 用途 | 使っているもの |
+|---|---|---|
+| hash_password / verify_password | パスワード保存・照合 | bcrypt（遅いハッシュ） |
+| validate_password_policy | パスワード強度チェック | 正規表現 |
+| create_access_token / decode_access_token | アクセストークン | PyJWT |
+| create_mfa_token / decode_mfa_token | 2FA 途中の一時トークン | PyJWT |
+| generate_token / hash_token | リフレッシュ・メール認証などの不透明トークン | secrets, hashlib(SHA-256) |
+| encrypt / decrypt | 後で元に戻す必要がある秘密（TOTP 鍵・Webhook 鍵）| AES-256-GCM (cryptography) |
+| sign_payload / verify_signature | Webhook の HMAC 署名 | hmac, hashlib |
 
-【アクセストークンとリフレッシュトークン】
-- アクセストークン（JWT, 15分）: API を呼ぶたびに Authorization: Bearer で送る。DB を見ずに検証できる。
-  ＝速いが、発行後に取り消せない → だから寿命を短くする。
-- リフレッシュトークン（ランダム文字列, 7日）: httpOnly Cookie に入れ、JS から読めないようにする。
-  DB に（ハッシュで）保存するので、ログアウトや漏洩時に取り消せる。
+【ハッシュと暗号化の使い分け】
+- 元の値が「二度と要らない」→ ハッシュ（パスワード・トークン）
+- 元の値が「後で必要」→ 暗号化（TOTP の秘密鍵は検証のたびに必要）
 """
+import base64
 import hashlib
+import hmac
+import os
 import re
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import bcrypt
 import jwt
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
 
-# ---------------------------------------------------------------------------
-# パスワード
-# ---------------------------------------------------------------------------
-
-# bcrypt は 72 バイトを超える部分を無視する仕様なので、それ以上は受け付けない
-PASSWORD_MAX_BYTES = 72
+# ---------------------------------------------------------------- パスワード
 PASSWORD_MIN_LENGTH = 10
+PASSWORD_MAX_BYTES = 72  # bcrypt の仕様上限
 
 
 def validate_password_policy(password: str, email: str | None = None) -> None:
-    """パスワードの強度チェック。違反があれば理由をすべて details に入れて返す。"""
     problems: list[dict[str, Any]] = []
     if len(password) < PASSWORD_MIN_LENGTH:
         problems.append({"rule": "min_length", "message": f"{PASSWORD_MIN_LENGTH}文字以上にしてください。"})
-    if len(password.encode("utf-8")) > PASSWORD_MAX_BYTES:
+    if len(password.encode()) > PASSWORD_MAX_BYTES:
         problems.append({"rule": "max_bytes", "message": f"{PASSWORD_MAX_BYTES}バイト以下にしてください。"})
     if not re.search(r"[A-Za-z]", password):
         problems.append({"rule": "letter", "message": "英字を1文字以上含めてください。"})
@@ -53,84 +55,131 @@ def validate_password_policy(password: str, email: str | None = None) -> None:
         raise AppError(ErrorCode.PASSWORD_POLICY_VIOLATION, details=problems)
 
 
+def _bcrypt_rounds() -> int:
+    # テストでは速度優先でコストを下げる（本番は 12 以上）
+    return 4 if get_settings().env == "test" else 12
+
+
 def hash_password(password: str) -> str:
-    # gensalt() のコスト（デフォルト 12）を上げるほど遅く＝総当たりに強くなる
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt(_bcrypt_rounds())).decode()
 
 
-def verify_password(password: str, password_hash: str) -> bool:
-    # bcrypt.checkpw は内部で定数時間比較を行う（タイミング攻撃対策）
+def verify_password(password: str, password_hash: str | None) -> bool:
+    if not password_hash:
+        return False
     try:
-        return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+        return bcrypt.checkpw(password.encode(), password_hash.encode())
     except ValueError:
         return False
 
 
-# ユーザーが存在しないときも同じ時間だけ bcrypt を回すためのダミーハッシュ。
-# これがないと「存在しないメールは即レス・存在するメールは遅い」ので、
-# 応答時間からメールアドレスの登録有無がバレる（ユーザー列挙攻撃）。
-DUMMY_PASSWORD_HASH = hash_password("dummy-password-for-timing-attack-0")
+# ユーザーが存在しない時も同じ時間 bcrypt を回し、応答時間で登録有無がバレないようにする
+_DUMMY_HASH: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# JWT（アクセストークン）
-# ---------------------------------------------------------------------------
+def dummy_verify(password: str) -> None:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password("dummy-password-0")
+    verify_password(password, _DUMMY_HASH)
 
 
-def create_access_token(user_id: int, role: str) -> tuple[str, int]:
-    """(トークン, 有効秒数) を返す。"""
+# ---------------------------------------------------------------- JWT
+def _jwt_encode(payload: dict[str, Any], expires: timedelta) -> str:
     s = get_settings()
     now = datetime.now(timezone.utc)
-    expires_in = s.access_token_expire_minutes * 60
-    payload = {
-        "sub": str(user_id),  # subject: 誰のトークンか（文字列にするのが仕様）
-        "role": role,
-        "type": "access",  # リフレッシュ用と取り違えないように種類を明記
-        "iss": s.jwt_issuer,  # issuer: 発行者
-        "aud": s.jwt_audience,  # audience: 想定受信者
-        "iat": now,  # issued at
-        "exp": now + timedelta(seconds=expires_in),  # expiration
-        "jti": uuid.uuid4().hex,  # JWT ID（一意な ID）
-    }
-    token = jwt.encode(payload, s.jwt_secret, algorithm=s.jwt_algorithm)
-    return token, expires_in
+    payload = {**payload, "iss": s.jwt_issuer, "aud": s.jwt_audience, "iat": now, "exp": now + expires,
+               "jti": uuid.uuid4().hex}
+    return jwt.encode(payload, s.jwt_secret, algorithm=s.jwt_algorithm)
 
 
-def decode_access_token(token: str) -> dict[str, Any]:
+def _jwt_decode(token: str, expected_type: str) -> dict[str, Any]:
     s = get_settings()
     try:
         payload = jwt.decode(
-            token,
-            s.jwt_secret,
-            # algorithms は必ずリストで固定する。
-            # ヘッダーの alg を信用すると "alg: none" 攻撃などを受ける。
-            algorithms=[s.jwt_algorithm],
-            audience=s.jwt_audience,
-            issuer=s.jwt_issuer,
+            token, s.jwt_secret, algorithms=[s.jwt_algorithm],  # alg は固定（alg:none 攻撃対策）
+            audience=s.jwt_audience, issuer=s.jwt_issuer,
             options={"require": ["exp", "iat", "sub", "iss", "aud"]},
         )
     except jwt.ExpiredSignatureError:
         raise AppError(ErrorCode.AUTH_TOKEN_EXPIRED)
     except jwt.InvalidTokenError:
         raise AppError(ErrorCode.AUTH_TOKEN_INVALID)
-    if payload.get("type") != "access":
+    if payload.get("type") != expected_type:
         raise AppError(ErrorCode.AUTH_TOKEN_INVALID)
     return payload
 
 
-# ---------------------------------------------------------------------------
-# リフレッシュトークン（不透明なランダム文字列）
-# ---------------------------------------------------------------------------
+def create_access_token(user_id: int, role: str, session_id: str) -> tuple[str, int]:
+    minutes = get_settings().access_token_expire_minutes
+    token = _jwt_encode({"sub": str(user_id), "role": role, "sid": session_id, "type": "access"},
+                        timedelta(minutes=minutes))
+    return token, minutes * 60
 
 
-def generate_refresh_token() -> str:
-    return secrets.token_urlsafe(48)
+def decode_access_token(token: str) -> dict[str, Any]:
+    return _jwt_decode(token, "access")
+
+
+def create_mfa_token(user_id: int) -> str:
+    """パスワードは正しかったが 2FA コード待ち、という「途中状態」を表す短命トークン。"""
+    return _jwt_encode({"sub": str(user_id), "type": "mfa"},
+                       timedelta(minutes=get_settings().mfa_token_expire_minutes))
+
+
+def decode_mfa_token(token: str) -> int:
+    return int(_jwt_decode(token, "mfa")["sub"])
+
+
+# ---------------------------------------------------------------- 不透明トークン
+def generate_token(nbytes: int = 32) -> str:
+    return secrets.token_urlsafe(nbytes)
 
 
 def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- 暗号化 (AES-GCM)
+def _aes() -> AESGCM:
+    return AESGCM(bytes.fromhex(get_settings().encryption_key))
+
+
+def encrypt(plaintext: str) -> str:
+    """AES-256-GCM: 暗号化＋改ざん検知。nonce(12バイト) は毎回ランダムに作り、暗号文の前に付けて保存する。"""
+    nonce = os.urandom(12)
+    ct = _aes().encrypt(nonce, plaintext.encode(), None)
+    return base64.b64encode(nonce + ct).decode()
+
+
+def decrypt(token: str) -> str:
+    raw = base64.b64decode(token)
+    return _aes().decrypt(raw[:12], raw[12:], None).decode()
+
+
+# ---------------------------------------------------------------- HMAC 署名 (Webhook)
+def sign_payload(secret: str, body: bytes, timestamp: int | None = None) -> str:
     """
-    DB にはトークンそのものではなくハッシュを保存する。
-    DB が漏れても、ハッシュからは元のトークンを作れないので悪用できない。
-    （ランダムで十分長い値なので、bcrypt のような遅いハッシュは不要で SHA-256 で良い）
+    Stripe 方式の署名ヘッダー: "t=<unix秒>,v1=<hex>"
+    署名対象に timestamp を含めることで、古いリクエストの再送（リプレイ攻撃）を拒否できる。
     """
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+    ts = timestamp or int(time.time())
+    mac = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={mac}"
+
+
+def verify_signature(secret: str, body: bytes, header: str | None, tolerance_seconds: int = 300) -> None:
+    if not header:
+        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)
+    try:
+        parts = dict(p.split("=", 1) for p in header.split(","))
+        ts = int(parts["t"])
+        sig = parts["v1"]
+    except (ValueError, KeyError):
+        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)
+    if abs(time.time() - ts) > tolerance_seconds:
+        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID, "署名の有効期限が切れています。")
+    expected = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    # == ではなく compare_digest（定数時間比較）。== だと一致する文字数で処理時間が変わり、推測される
+    if not hmac.compare_digest(expected, sig):
+        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)

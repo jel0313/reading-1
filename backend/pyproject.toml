@@ -1,0 +1,17 @@
+[tool.ruff]
+line-length = 160
+target-version = "py313"
+
+[tool.ruff.lint]
+# E/F: 基本エラー, I: import 順, B: バグになりやすい書き方, S: セキュリティ(bandit), ASYNC: async の落とし穴
+select = ["E", "F", "I", "B", "ASYNC", "S"]
+ignore = [
+    "S101",  # assert（テストで使う）
+    "S608",  # SQL 文字列組み立て（列名は許可リスト・値はプレースホルダで安全にしている）
+    "B008",  # FastAPI の Depends()/File() は引数のデフォルトに書くのが流儀
+    "S105", "S106",  # テスト・開発用の固定文字列
+    "B904",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]

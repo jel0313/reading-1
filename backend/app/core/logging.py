@@ -1,10 +1,9 @@
 """
-ログ設定。
+構造化（JSON）ログ。
 
-【学習ポイント】
-- 本番では JSON 形式で 1 行 1 イベントにすると、ログ基盤（CloudWatch, Datadog 等）で検索しやすい。
-- すべてのログに request_id を付けると「このエラーはどのリクエストで起きた？」を追える。
-- パスワード・トークンなどの秘密情報は絶対にログに出さない。
+- 1 行 = 1 イベントの JSON にすると、ログ基盤で `status:500 AND path:/api/v1/orders` のように検索できる。
+- request_id と trace_id（OpenTelemetry）を全ログに付け、1 リクエストの処理を横断して追えるようにする。
+- 秘密情報（パスワード・トークン）は絶対にログに出さない。
 """
 import json
 import logging
@@ -12,6 +11,16 @@ import sys
 from datetime import datetime, timezone
 
 from app.core.context import get_request_id
+
+
+def _trace_id() -> str | None:
+    try:
+        from opentelemetry import trace
+
+        ctx = trace.get_current_span().get_span_context()
+        return format(ctx.trace_id, "032x") if ctx.is_valid else None
+    except Exception:  # pragma: no cover
+        return None
 
 
 class JsonFormatter(logging.Formatter):
@@ -23,13 +32,14 @@ class JsonFormatter(logging.Formatter):
             "msg": record.getMessage(),
             "request_id": get_request_id(),
         }
-        # logger.info("...", extra={"extra_fields": {...}}) で追加項目を渡せる
+        if tid := _trace_id():
+            payload["trace_id"] = tid
         extra = getattr(record, "extra_fields", None)
         if isinstance(extra, dict):
             payload.update(extra)
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False)
+        return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -38,5 +48,5 @@ def setup_logging(level: str = "INFO") -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
-    # uvicorn 標準のアクセスログは自前の middleware で出すので抑制
     logging.getLogger("uvicorn.access").disabled = True
+    logging.getLogger("httpx").setLevel(logging.WARNING)

@@ -19,18 +19,23 @@ class _TooLarge(Exception):
 
 
 class BodySizeLimitMiddleware:
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int, upload_max_bytes: int | None = None,
+                 upload_path_suffixes: tuple[str, ...] = ("/images",)) -> None:
         self.app = app
-        self.max_bytes = max_bytes
+        self.default_max = max_bytes
+        # 画像アップロードなど一部のパスだけ上限を大きくする
+        self.upload_max = upload_max_bytes or max_bytes
+        self.upload_suffixes = upload_path_suffixes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        max_bytes = self.upload_max if scope["path"].endswith(self.upload_suffixes) else self.default_max
         headers = dict(scope.get("headers") or [])
         content_length = headers.get(b"content-length")
-        if content_length is not None and content_length.isdigit() and int(content_length) > self.max_bytes:
+        if content_length is not None and content_length.isdigit() and int(content_length) > max_bytes:
             await error_json(ErrorCode.REQUEST_TOO_LARGE)(scope, receive, send)
             return
 
@@ -42,7 +47,7 @@ class BodySizeLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > max_bytes:
                     raise _TooLarge()
             return message
 

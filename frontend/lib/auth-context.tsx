@@ -1,10 +1,8 @@
 "use client";
 /**
- * ログイン状態をアプリ全体で共有する React Context。
- *
- * ページを再読み込みするとメモリ上のアクセストークンは消える。
- * そこで起動時に /api/auth/refresh を呼び、Cookie のリフレッシュトークンから
- * セッションを復元する（= ログイン状態が保たれているように見える）。
+ * ログイン状態の共有。
+ * - 起動時に /auth/refresh を呼んで Cookie からセッションを復元（再読み込みしてもログインが続く）
+ * - login() は 2FA が必要なら { mfaToken } を返す → 画面が認証コード入力に切り替わる
  */
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -13,16 +11,26 @@ import { api, loginRequest, logoutRequest, refreshAccessToken, setAccessToken, s
 type AuthState = {
   user: User | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<{ mfaToken?: string }>;
+  completeLogin: (accessToken: string) => Promise<void>;
   logout: () => Promise<void>;
+  reload: () => Promise<void>;
 };
 
-const AuthContext = createContext<AuthState | null>(null);
+const Ctx = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
+
+  const reload = useCallback(async () => {
+    try {
+      setUser(await api<User>("/auth/me"));
+    } catch {
+      setUser(null);
+    }
+  }, []);
 
   useEffect(() => {
     setOnSessionExpired(() => {
@@ -31,43 +39,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       router.push("/login?expired=1");
     });
     (async () => {
-      if (await refreshAccessToken()) {
-        try {
-          setUser(await api<User>("/api/auth/me"));
-        } catch {
-          setUser(null);
-        }
-      }
+      if (await refreshAccessToken()) await reload();
       setLoading(false);
     })();
-  }, [router]);
+  }, [router, reload]);
 
   const login = useCallback(async (email: string, password: string) => {
-    await loginRequest(email, password);
-    setUser(await api<User>("/api/auth/me"));
-  }, []);
+    const t = await loginRequest(email, password);
+    if (t.mfa_required && t.mfa_token) return { mfaToken: t.mfa_token };
+    await reload();
+    return {};
+  }, [reload]);
+
+  const completeLogin = useCallback(async (token: string) => {
+    setAccessToken(token);
+    await reload();
+  }, [reload]);
 
   const logout = useCallback(async () => {
     await logoutRequest();
     setUser(null);
-    router.push("/login");
+    router.push("/");
   }, [router]);
 
-  return <AuthContext.Provider value={{ user, loading, login, logout }}>{children}</AuthContext.Provider>;
+  return <Ctx.Provider value={{ user, loading, login, completeLogin, logout, reload }}>{children}</Ctx.Provider>;
 }
 
-export function useAuth(): AuthState {
-  const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error("useAuth must be used inside AuthProvider");
-  return ctx;
+export function useAuth() {
+  const c = useContext(Ctx);
+  if (!c) throw new Error("useAuth must be inside AuthProvider");
+  return c;
 }
 
-/** ログイン必須ページで使う。未ログインならログイン画面へ。 */
-export function useRequireAuth(): User | null {
+/** ログイン必須ページ用。roles を渡すと管理者専用などにできる */
+export function useRequireAuth(roles?: User["role"][]): User | null {
   const { user, loading } = useAuth();
   const router = useRouter();
   useEffect(() => {
-    if (!loading && !user) router.replace("/login");
-  }, [loading, user, router]);
-  return user;
+    if (loading) return;
+    if (!user) router.replace("/login");
+    else if (roles && !roles.includes(user.role)) router.replace("/");
+  }, [loading, user, router, roles]);
+  return user && (!roles || roles.includes(user.role)) ? user : null;
 }

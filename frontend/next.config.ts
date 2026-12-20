@@ -21,8 +21,8 @@ const csp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "connect-src 'self'", // fetch できる先を自分自身（= /api 経由）に限定
+  "img-src 'self' data: blob: http://localhost:9000",
+  `connect-src 'self' ${process.env.NEXT_PUBLIC_WS_URL ?? ""}`, // fetch / WebSocket の接続先を限定
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -31,7 +31,8 @@ const csp = [
 const nextConfig: NextConfig = {
   poweredByHeader: false, // "X-Powered-By: Next.js" を出さない
   async rewrites() {
-    return [{ source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` }];
+    return [{ source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` },
+      { source: "/uploads/:path*", destination: `${BACKEND_URL}/uploads/:path*` }];
   },
   async headers() {
     return [

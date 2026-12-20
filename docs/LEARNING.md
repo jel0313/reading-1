@@ -1,213 +1,248 @@
 # 学習チェックリスト
 
-コードを読みながら、理解できたものに `[x]` を付けていきましょう。
-各項目に **「どのファイルを読めば分かるか」** を書いています。
+理解できた項目に `[x]` を付けていきましょう。各項目に **読むべきファイル** を書いています。
+（パスは `backend/app/` からの相対パス。フロントは `frontend/` から）
 
-おすすめの進め方:
-1. まず [ARCHITECTURE.md](ARCHITECTURE.md) の図を眺める
-2. 下の「読む順番」に沿ってファイルを開く
-3. テスト（`backend/tests/`）を読む → テストは「仕様書」になっている
-4. 最後の「改造課題」で手を動かす
+## 進め方
+
+```mermaid
+flowchart LR
+    A["① ARCHITECTURE.md<br/>の図を眺める"] --> B["② 動かす<br/>docker compose up"] --> C["③ 下の「読む順番」<br/>でコードを読む"] --> D["④ テストを読む<br/>(仕様書として)"] --> E["⑤ 改造課題"]
+```
 
 ---
 
-## 読む順番（おすすめ）
+## 読む順番（おすすめルート）
 
 | # | ファイル | ここで分かること |
 |---|---|---|
-| 1 | `backend/app/main.py` | アプリ全体の組み立て（ミドルウェア・例外・ルーター） |
-| 2 | `backend/app/db/migrations/001_init.sql` | どんなデータを扱うか |
-| 3 | `backend/app/api/routers/projects.py` | API の入口（一番素直な CRUD） |
-| 4 | `backend/app/services/project_service.py` | 認可と業務ルール |
-| 5 | `backend/app/repositories/project_repo.py` | 生 SQL |
-| 6 | `backend/app/core/errors.py` → `api/exception_handlers.py` | エラーが JSON になるまで |
-| 7 | `backend/app/api/deps.py` | 認証ユーザーの取り出し |
-| 8 | `backend/app/core/security.py` → `services/auth_service.py` | パスワード・JWT・リフレッシュ |
-| 9 | `backend/app/middleware/*` | セキュリティヘッダー・リクエストID・サイズ制限 |
-| 10 | `frontend/lib/api.ts` | フロントからの API 呼び出しと自動リフレッシュ |
+| 1 | `main.py` | アプリの組み立て：ミドルウェア順・ルーター・運用エンドポイント |
+| 2 | `infra/migrations/*.sql` | 扱うデータ。コメントに設計意図 |
+| 3 | `core/errors.py` → `api/exception_handlers.py` | エラーが JSON になるまで |
+| 4 | `api/deps.py` | 認証（JWT / API キー）と認可（RBAC・テナント） |
+| 5 | `modules/catalog/`（router → service → repo） | 標準的な CRUD・検索・キャッシュ |
+| 6 | `modules/inventory/service.py` | 同時実行制御（売り越し防止・デッドロック防止） |
+| 7 | `modules/orders/`（pricing → state → service） | 最も複雑なトランザクション |
+| 8 | `infra/idempotency.py` | 二重注文の防止 |
+| 9 | `modules/payments/service.py` | 外部決済の Webhook・署名・重複排除 |
+| 10 | `infra/outbox.py` → `infra/jobs.py` → `worker.py` | イベント駆動・非同期処理 |
+| 11 | `modules/notifications/` | WebSocket・Redis Pub/Sub |
+| 12 | `modules/webhooks/service.py` | 外部への送信・SSRF 対策・リトライ |
+| 13 | `modules/auth/` | 2FA・OAuth・パスワードリセット |
+| 14 | `tests/test_checkout.py` | 仕様をテストで確認 |
+| 15 | `frontend/lib/api.ts` → `frontend/lib/notifications.tsx` | フロント側の認証・自動リフレッシュ・WebSocket |
 
 ---
 
 ## 1. Web システムの基礎
 
-- [ ] HTTP リクエスト/レスポンスの構造（メソッド・パス・ヘッダー・ボディ・ステータス）
-- [ ] HTTP メソッドの使い分け: GET（取得）/ POST（作成）/ PATCH（部分更新）/ PUT（置換）/ DELETE（削除）
-- [ ] 冪等性: 同じリクエストを何回送っても結果が同じか（GET・PUT・DELETE は冪等、POST は非冪等）→ `logout` が冪等な理由
-- [ ] ステータスコードの意味と使い分け → `docs/ERROR_CODES.md`
-- [ ] REST のリソース設計（`/projects/{id}/tasks` のような入れ子）→ `routers/tasks.py`
-- [ ] JSON とフォーム（`application/x-www-form-urlencoded`）の違い → `/login` だけフォーム
-- [ ] Cookie の属性: `HttpOnly` / `Secure` / `SameSite` / `Path` / `Max-Age` → `routers/auth.py` `_set_refresh_cookie`
-- [ ] オリジン（スキーム＋ホスト＋ポート）と同一オリジンポリシー
-- [ ] CORS とプリフライト（OPTIONS）→ `main.py` の `CORSMiddleware`
-- [ ] リバースプロキシ（Next.js rewrites / nginx）と `X-Forwarded-For` → `next.config.ts`, `deps.py client_ip`
-- [ ] ステートレス（JWT）とステートフル（DB のセッション）の違い
-- [ ] ヘルスチェック: liveness と readiness の違い → `routers/health.py`
+- [ ] HTTP メソッドと冪等性（GET/PUT/DELETE は冪等、POST は非冪等 → だから冪等キーが要る）
+- [ ] ステータスコードの使い分け → `docs/ERROR_CODES.md`
+- [ ] REST のリソース設計（`/shops/{id}/products/{id}/images`）→ `docs/API_ENDPOINTS.md`
+- [ ] API バージョニング（`/api/v1`）→ `main.py build_api_router`
+- [ ] Cookie 属性 `HttpOnly / Secure / SameSite / Path` → `modules/auth/router.py`
+- [ ] 同一オリジンポリシーと CORS・プリフライト → `main.py`
+- [ ] リバースプロキシと `X-Forwarded-For`・実クライアント IP → `infra/nginx.conf`, `api/deps.py client_ip`
+- [ ] ETag / `If-None-Match` / 304 Not Modified → `modules/catalog/router.py product_detail`
+- [ ] `Cache-Control`（公開商品は `public`、個人情報は `no-store`）→ `middleware/security_headers.py`
+- [ ] gzip 圧縮 → `main.py GZipMiddleware`, `nginx.conf`
+- [ ] multipart/form-data（ファイルアップロード）→ `catalog/router.py upload_image`
+- [ ] ストリーミングレスポンス（巨大 CSV）→ `orders/router.py export_orders`
+- [ ] WebSocket の仕組みと HTTP からのアップグレード → `notifications/router.py`, `nginx.conf`
+- [ ] ヘルスチェック（liveness / readiness）→ `main.py`
 
 ## 2. FastAPI
 
-- [ ] `APIRouter` と `include_router` によるファイル分割 → `main.py`
-- [ ] パスパラメータ・クエリパラメータ・ボディの受け取り方 → `routers/tasks.py list_tasks`
-- [ ] `Annotated[int, Query(ge=1, le=100)]` による制約付きパラメータ
-- [ ] `Query(alias="status")` で Python の予約語・変数名と衝突する名前を扱う
-- [ ] pydantic モデルでのリクエスト検証（`Field(min_length=...)`）→ `schemas/*`
-- [ ] `response_model` によるレスポンスの整形（余計な列が自動で落ちる）→ `UserOut`
-- [ ] `status_code=201` / `204` の指定
-- [ ] **依存性注入 `Depends`**: DB 接続・認証ユーザー・権限チェック → `api/deps.py`
-- [ ] 依存関数の連鎖（`require_admin` → `get_actor` → `get_conn`）
-- [ ] `yield` を使う依存関数（前処理・後処理）→ `db/pool.py get_conn`
-- [ ] 依存関数ファクトリ（引数付きの依存関数を作る）→ `deps.py rate_limit`
-- [ ] `dependencies=[Depends(...)]`（戻り値を使わない依存関数）
-- [ ] `lifespan` で起動・終了時の処理 → `main.py`
-- [ ] 例外ハンドラ `add_exception_handler` → `api/exception_handlers.py`
-- [ ] `RequestValidationError` を独自形式に変換する
-- [ ] ミドルウェア（`BaseHTTPMiddleware` と純粋 ASGI の 2 通り）→ `middleware/*`
-- [ ] ミドルウェアの順序（後から追加 = 外側）
-- [ ] `OAuth2PasswordBearer` / `OAuth2PasswordRequestForm` と `/docs` の Authorize ボタン
-- [ ] `responses=` で `/docs` にエラー形式を表示する → `schemas/common.py error_responses`
-- [ ] パスの定義順（`/me` を `/{user_id}` より先に）→ `routers/users.py`
-- [ ] 本番で `/docs` を無効化する → `main.py`
-- [ ] `async def` と同期処理（bcrypt は CPU を使う。大量アクセス時は `run_in_threadpool` も検討）
+- [ ] `APIRouter` の prefix と入れ子 `include_router` → `main.py`
+- [ ] `Annotated[int, Query(ge=1, le=100)]` / `Path(ge=1)` / `Header(alias=…)`
+- [ ] pydantic の `Field`・`field_validator`・`model_validator` → `catalog/schemas.py`, `coupons/router.py`
+- [ ] `extra="forbid"`（マスアサインメント対策）→ `api/schemas.py InputModel`
+- [ ] ジェネリックなレスポンスモデル `CursorPage[T]` → `api/schemas.py`
+- [ ] `response_model` で余計な列を落とす（`password_hash` を返さない）
+- [ ] 依存性注入 `Depends` とキャッシュ（1 リクエスト内で `get_conn` は 1 回だけ実行される）
+- [ ] 依存関数ファクトリ（`shop_perm(Perm.X)`, `limit_by_ip(...)`）→ `api/deps.py`
+- [ ] 依存関数でパスパラメータを受け取る（`shop_id`）→ `api/deps.py shop_perm`
+- [ ] ルーター全体に掛ける依存（`dependencies=[Depends(maintenance_guard)]`）
+- [ ] `lifespan`（起動・終了時の処理）→ `main.py`
+- [ ] 例外ハンドラ（独自例外・バリデーション・404/405・DB 例外）→ `api/exception_handlers.py`
+- [ ] ミドルウェア：`BaseHTTPMiddleware` と純粋 ASGI の違い → `middleware/`
+- [ ] `JSONResponse` / `StreamingResponse` / `Response(status_code=304)` を直接返す
+- [ ] WebSocket エンドポイント・`HTTPConnection`（HTTP と WS 共通の型）
+- [ ] `UploadFile` / `File(...)`
+- [ ] `StaticFiles` のマウント → `main.py`
+- [ ] OAuth2PasswordBearer と /docs の Authorize ボタン
+- [ ] 本番で /docs を無効化
 
-## 3. CRUD とデータベース（生 SQL）
+## 3. データベース（生 SQL・PostgreSQL）
 
-- [ ] 接続プールの作成・取得・返却 → `db/pool.py`
-- [ ] プレースホルダ `$1, $2` で値を渡す（**文字列連結しない**）
-- [ ] `fetch` / `fetchrow` / `fetchval` / `execute` / `executemany` の使い分け
-- [ ] `INSERT ... RETURNING` → `user_repo.create`
-- [ ] `UPDATE` の結果（`"UPDATE 1"`）で更新件数を判定 → `user_repo.delete`
-- [ ] `JOIN` / `LEFT JOIN` の違い（メンバーでないと NULL になる）→ `task_repo.get_with_member_role`
-- [ ] 相関サブクエリで件数を取る → `project_repo._SELECT_FOR_USER`
-- [ ] ウィンドウ関数 `COUNT(*) OVER()` で一覧と総件数を 1 クエリで → `user_repo.list_users`
-- [ ] `LIMIT / OFFSET` によるページネーション（と、大量データでの弱点 → キーセットページネーション）
-- [ ] 任意条件の検索 `($2::text IS NULL OR status = $2)` → `task_repo.list_tasks`
-- [ ] `ILIKE` による部分一致検索
-- [ ] `ORDER BY` を許可リストから組み立てる → `task_repo.SORT_SQL`
-- [ ] 動的な `UPDATE SET` を安全に作る → `repositories/_sql.py`
-- [ ] 集計: `COUNT(*) FILTER (WHERE ...)` → `project_repo.stats`
-- [ ] CTE（`WITH ... AS`）で INSERT 結果に JOIN → `task_repo.create_comment`
-- [ ] **トランザクション**（`async with conn.transaction()`）→ `project_service.create_project`
-- [ ] トランザクション内で例外を投げるとロールバックされる（だから再利用検知はフラグで後から raise）→ `auth_service.refresh`
-- [ ] 行ロック `SELECT ... FOR UPDATE` で競合を防ぐ → `token_repo.get_by_hash_for_update`
-- [ ] **楽観的ロック**（version 列）→ `task_repo.update_with_version`
-- [ ] アトミックな更新（読んでから書かず、`SET count = count + 1` の 1 文で）→ `user_repo.register_failed_login`
-- [ ] 制約: `NOT NULL` / `CHECK` / `UNIQUE` / `FOREIGN KEY` → `001_init.sql`
-- [ ] 関数インデックス `UNIQUE (lower(email))`
-- [ ] `ON DELETE CASCADE` / `ON DELETE SET NULL`
-- [ ] インデックスを張る列の選び方（WHERE・JOIN・ORDER BY に使う列）
-- [ ] トリガーで `updated_at` を自動更新
-- [ ] UNIQUE 違反を捕まえて 409 に変換（「先に SELECT で確認」は競合に弱い）→ `auth_service.register`
-- [ ] マイグレーションの仕組み → `db/migrate.py`
-- [ ] `JSONB` 列の扱い → `audit_logs.detail`, `pool._init_connection`
-- [ ] （発展）`EXPLAIN ANALYZE` で実行計画を見る
+**基本**
+- [ ] 接続プール・`statement_timeout`・`application_name` → `infra/db.py`
+- [ ] プレースホルダ `$1`（SQL インジェクション対策）と「列名は許可リスト」→ `api/sql.py`
+- [ ] `fetch / fetchrow / fetchval / execute / executemany / cursor` の使い分け
+- [ ] `INSERT … RETURNING` / `UPDATE … RETURNING`
+- [ ] UPSERT `INSERT … ON CONFLICT DO UPDATE / DO NOTHING` → `cart/router.py`, `infra/jobs.py`
+- [ ] JSONB 列 → `product_variants.attributes`, `audit_logs.detail`
+- [ ] 配列型と `= ANY($1)`、`UNNEST` → `inventory/service.py bulk_set`
 
-## 4. 認証（Authentication: あなたは誰？）
+**クエリ**
+- [ ] `JOIN` / `LEFT JOIN`（メンバーでなければ NULL）
+- [ ] `EXISTS` サブクエリ（在庫ありの絞り込み）→ `catalog/repo.py`
+- [ ] 相関サブクエリ（件数・サムネイル）
+- [ ] `json_agg` / `json_build_object` で N+1 問題を回避 → `catalog/repo.py VARIANTS_JSON`
+- [ ] 再帰 CTE（カテゴリの子孫）→ `catalog/repo.py build_search_filters`
+- [ ] CTE で INSERT/UPDATE の結果を使う → `inventory/service.py bulk_set`
+- [ ] `DISTINCT ON` → `users/repo.py list_sessions`
+- [ ] ウィンドウ関数 `COUNT(*) OVER()`・`RANK() OVER`・移動平均 → `shops/analytics.py`
+- [ ] `COUNT(*) FILTER (WHERE …)` / `GROUP BY`
+- [ ] `generate_series` で「0 件の日」も出す → `admin/router.py dashboard`
+- [ ] `date_trunc` で日単位集計
+- [ ] `ILIKE` と **LIKE ワイルドカードのエスケープ** → `catalog/repo.py escape_like`
+- [ ] pg_trgm によるあいまい検索と GIN インデックス
+- [ ] キーセット（カーソル）ページング・行値比較 `(a, b) < ($1, $2)` → `api/pagination.py`
+- [ ] 動的 WHERE を安全に組み立てる → `api/sql.py Where`
 
-- [ ] パスワードは平文でもただのハッシュでもなく **bcrypt** で保存する理由 → `core/security.py`
-- [ ] bcrypt の 72 バイト制限
-- [ ] パスワードポリシー（理由をすべて返す）→ `validate_password_policy`
-- [ ] JWT の構造（ヘッダー.ペイロード.署名）と標準クレーム `sub / exp / iat / iss / aud / jti`
-- [ ] JWT 検証時に `algorithms` を固定する理由（`alg: none` 攻撃）
-- [ ] アクセストークン（短命・JWT）とリフレッシュトークン（長命・DB 管理）の役割分担
-- [ ] リフレッシュトークンを **ハッシュ化して** DB 保存する理由
-- [ ] リフレッシュトークンのローテーションと**再利用検知**（family_id）
-- [ ] トークンの置き場所: アクセス=メモリ、リフレッシュ=httpOnly Cookie → `frontend/lib/api.ts`
-- [ ] ページ再読み込み時のセッション復元 → `frontend/lib/auth-context.tsx`
-- [ ] 401 を受けたら自動リフレッシュして再試行・同時リフレッシュの抑止 → `api.ts refreshAccessToken`
-- [ ] ログアウト = リフレッシュトークンの失効（JWT は失効できない点に注意）
-- [ ] パスワード変更時に全セッションを失効させる → `auth_service.change_password`
-- [ ] ユーザー列挙対策（エラーを同じにする・ダミーハッシュで時間を揃える）→ `auth_service.login`
-- [ ] アカウントロック（失敗回数）と `423 Locked` + `Retry-After`
+**整合性・同時実行**
+- [ ] トランザクションとロールバック → `orders/service.py checkout`
+- [ ] 条件付き UPDATE で売り越し防止 → `inventory/service.py reserve`
+- [ ] ロック順序を揃えてデッドロック防止（`sorted(items)`）
+- [ ] `SELECT … FOR UPDATE`（行ロック）→ クーポン・リフレッシュトークン
+- [ ] `FOR UPDATE SKIP LOCKED`（ジョブキュー）→ `infra/jobs.py`, `infra/outbox.py`
+- [ ] 楽観的ロック（version 列）→ `catalog/repo.py update_with_version`
+- [ ] 状態を条件にした UPDATE（`WHERE status = 現在値`）→ `orders/state.py`
+- [ ] アドバイザリロック → `infra/migrate.py`
+- [ ] UNIQUE 違反を捕まえて 409 にする（「先に SELECT」は競合に弱い）
+- [ ] 1 文で完結するアトミックな更新（`count = count + 1`）
+- [ ] トランザクション内で raise するとロールバックされる → `auth/service.py refresh` の工夫
 
-## 5. 認可（Authorization: 何をしてよい？）
+**設計**
+- [ ] 制約（NOT NULL / CHECK / UNIQUE / FK / 複数列 CHECK）
+- [ ] 部分インデックス・部分ユニークインデックス → `addresses_one_default_per_user`
+- [ ] citext（大文字小文字を区別しない）
+- [ ] `ON DELETE CASCADE / SET NULL / RESTRICT`
+- [ ] 論理削除（`deleted_at`）と物理削除の使い分け
+- [ ] スナップショット（注文時点の価格・住所を保存）→ `order_items`, `orders.shipping_address`
+- [ ] 意図的な非正規化（`min_price`, `rating_avg`）
+- [ ] 台帳（`stock_movements`）で変更履歴を残す
+- [ ] お金は整数で持つ・端数処理を決める → `orders/pricing.py`
+- [ ] マイグレーションの仕組み → `infra/migrate.py`
 
-- [ ] 401 と 403 の違い
-- [ ] ロールベース（RBAC: admin / user）→ `deps.require_admin`, `user_service`
-- [ ] リソースベース（プロジェクトのメンバー・オーナー）→ `project_service.require_member / require_owner`
-- [ ] 存在を隠すための 404（IDOR 対策）→ `project_service` 冒頭コメント
-- [ ] 「作成者 or オーナー」のような複合条件 → `task_service.delete_task`
-- [ ] JWT の role を信じず DB で毎回確認する設計と、そのトレードオフ → `deps.get_actor`
-- [ ] 管理者が自分自身を降格・削除できないようにする → `user_service.update_by_admin`
-- [ ] マスアサインメント対策（`extra="forbid"`、本人用と管理者用でスキーマを分ける）→ `schemas/user.py`
-- [ ] 監査ログ（誰が・いつ・何を）→ `audit_repo`
+## 4. 認証
 
-## 6. セキュリティ強化
+- [ ] bcrypt とコスト・72 バイト制限・ダミーハッシュ（タイミング攻撃）→ `core/security.py`
+- [ ] パスワードポリシー
+- [ ] JWT の構造とクレーム（`sub/exp/iat/iss/aud/jti/sid`）・`alg` 固定
+- [ ] アクセストークン / リフレッシュトークンの役割分担
+- [ ] リフレッシュトークンのローテーションと再利用検知（family）
+- [ ] セッション一覧・他端末ログアウト → `users/repo.py list_sessions`
+- [ ] メール認証・パスワードリセット（使い捨てトークンをハッシュ保存・期限・1 回限り）
+- [ ] ユーザー列挙対策（同じ応答・同じ時間）
+- [ ] アカウントロック（423 + Retry-After）
+- [ ] 2 段階認証 TOTP・リカバリーコード・リプレイ防止 → `auth/service.py`
+- [ ] ハッシュと暗号化の使い分け（TOTP 秘密鍵は AES-GCM で暗号化）
+- [ ] OAuth 2.0 Authorization Code Flow・state・PKCE → `auth/oauth.py`
+- [ ] オープンリダイレクト対策（redirect_uri の許可リスト）
+- [ ] 外部 ID とのアカウント連携（確認済みメールのみ）
+- [ ] API キー（prefix で検索・全体をハッシュ比較・scope・失効・期限）→ `api/deps.py`, `shops/service.py`
+- [ ] フロント: トークンをメモリに置く・自動リフレッシュ・同時リフレッシュの抑止 → `frontend/lib/api.ts`
 
-- [ ] **SQL インジェクション**: プレースホルダ・許可リスト → `tests/test_security.py`
-- [ ] **XSS**: React の自動エスケープ・CSP・トークンを localStorage に置かない
-- [ ] **CSRF**: `SameSite=Strict` Cookie ＋ 独自ヘッダー必須 → `deps.require_csrf_header`
-- [ ] **クリックジャッキング**: `X-Frame-Options: DENY` / `frame-ancestors 'none'`
-- [ ] セキュリティヘッダー一式 → `middleware/security_headers.py`（表で解説あり）
-- [ ] `Strict-Transport-Security`（HSTS）は HTTPS の本番だけ
-- [ ] API レスポンスに `Cache-Control: no-store`
-- [ ] Host ヘッダー攻撃対策 `TrustedHostMiddleware`
-- [ ] CORS で `*` を使わない（Cookie を使うなら仕様上も不可）
-- [ ] リクエストボディサイズ制限（DoS 対策）→ `middleware/body_size.py`
-- [ ] レート制限（IP 単位）とその限界（複数台構成では Redis 等が必要）→ `core/rate_limit.py`
-- [ ] 秘密情報を環境変数で渡す・`.env` をコミットしない → `.gitignore`, `core/config.py`
-- [ ] 設定の型チェックで「秘密鍵が短い」まま起動させない（`min_length=32`）
-- [ ] サーバー情報を隠す（`--no-server-header`, `poweredByHeader: false`）
-- [ ] 本番で `/docs` を隠す
-- [ ] 500 エラーで内部情報（スタックトレース・SQL）を返さない
-- [ ] バリデーションエラーで入力値（パスワード等）をエコーしない → `validation_error_handler`
-- [ ] ログに秘密情報・クエリ文字列を出さない → `middleware/request_context.py`
-- [ ] 外部から来た `X-Request-ID` を検証する（ログインジェクション対策）
-- [ ] コンテナを root で動かさない → `backend/Dockerfile`
-- [ ] （発展）OWASP Top 10 を読んで、このアプリで対策済み/未対策を整理する
+## 5. 認可
 
-## 7. エラー設計
+- [ ] 401 と 403 の違い・存在を隠す 404
+- [ ] RBAC（ロール → パーミッション）と「ロール名でなく権限でチェック」→ `core/permissions.py`
+- [ ] マルチテナント（全クエリに `shop_id`）→ `shop_perm()`
+- [ ] プラットフォームの役割（admin / support）とショップの役割（owner / manager / staff）の二層
+- [ ] API キーの最小権限（危険な scope は付与不可）
+- [ ] 人間専用 API（`CurrentUser`）と機械も使える API（`AnyActor`）
+- [ ] 「画面でボタンを隠す」はセキュリティではない → `frontend/app/seller/[shopId]/layout.tsx`
+- [ ] 監査ログ（誰が・何を・どこから・request_id）→ `infra/audit.py`
 
-- [ ] エラーコード（機械向け）とメッセージ（人向け）を分ける → `core/errors.py`
-- [ ] 全エラー共通のレスポンス形式 `{"error": {code, message, details, request_id}}`
-- [ ] サービス層は HTTPException ではなく `AppError` を投げる（HTTP から独立させる）
-- [ ] `details` に項目ごとの理由を入れる（バリデーション・パスワードポリシー・楽観的ロック）
-- [ ] 404/405 などフレームワーク由来のエラーも同じ形式にする
-- [ ] DB 例外（UNIQUE 違反・接続不可）の変換
-- [ ] 想定外の例外をミドルウェアで最終キャッチする理由 → `middleware/request_context.py`
-- [ ] `request_id` でクライアントのエラー表示とサーバーログを結びつける
-- [ ] フロントでエラーコードごとに挙動を変える（EXPIRED→リフレッシュ、CONFLICT→再読み込み）
-- [ ] `Retry-After` ヘッダー（429 / 423）
+## 6. セキュリティ
 
-## 8. ログ・運用
+- [ ] SQL インジェクション（プレースホルダ・許可リスト）
+- [ ] XSS（React の自動エスケープ・CSP・トークンを localStorage に置かない）
+- [ ] CSRF（SameSite=Strict + 独自ヘッダー必須）→ `api/deps.py require_csrf_header`
+- [ ] WebSocket の Origin チェックとワンタイムチケット
+- [ ] SSRF（Webhook 送信先の IP 検証・送信直前の再検証・リダイレクト不可）→ `webhooks/service.py`
+- [ ] Webhook 受信の HMAC 署名検証・タイムスタンプ（リプレイ攻撃）・定数時間比較 → `core/security.py`
+- [ ] ファイルアップロード：マジックナンバー判定・サイズ制限・ファイル名を UUID に → `catalog/service.py`
+- [ ] パストラバーサル対策 → `infra/storage.py LocalStorage._path`
+- [ ] セキュリティヘッダー一式 → `middleware/security_headers.py`
+- [ ] TrustedHost・ボディサイズ制限
+- [ ] レート制限（Redis 共有・Nginx でも二重に）
+- [ ] 秘密情報は環境変数・設定の型チェック
+- [ ] ログに秘密情報やクエリ文字列を出さない・エラーで内部情報を返さない
+- [ ] `/metrics` を外部に出さない
+- [ ] コンテナを root で動かさない
+- [ ] ruff のセキュリティルール（`S` = bandit）→ `pyproject.toml`
 
-- [ ] 構造化ログ（JSON 1 行 1 イベント）→ `core/logging.py`
-- [ ] `contextvars` でリクエストごとの値を引き回す → `core/context.py`
-- [ ] アクセスログ（メソッド・パス・ステータス・処理時間）
-- [ ] 4xx は info、5xx は error（アラートの対象を絞る）
-- [ ] Docker Compose（DB のヘルスチェック待ち）→ `docker-compose.yml`
-- [ ] マルチステージビルド → `frontend/Dockerfile`
+## 7. 大規模システムの設計パターン
+
+- [ ] モジュラーモノリス → `ARCHITECTURE.md §2`
+- [ ] 純粋関数にドメインロジックを切り出す → `orders/pricing.py` と `tests/test_pricing.py`
+- [ ] ステートマシン → `orders/state.py`
+- [ ] Transactional Outbox → `infra/outbox.py`
+- [ ] イベント駆動・Pub/Sub・購読者の登録（レジストリ）→ `modules/registry.py`
+- [ ] ジョブキュー・指数バックオフ＋ジッター・デッドレター → `infra/jobs.py`
+- [ ] 重複排除（dedupe_key・イベント ID・冪等キー）
+- [ ] 「少なくとも 1 回」配信と受信側の冪等性
+- [ ] 冪等キー → `infra/idempotency.py`
+- [ ] Cache-Aside とキャッシュの無効化・Redis が落ちても止めない（劣化運転）→ `infra/cache.py`
+- [ ] Strategy パターン（ストレージ・メール・OAuth プロバイダの差し替え）
+- [ ] 機能フラグ・メンテナンスモード → `infra/flags.py`
+- [ ] 外部決済連携（Webhook を正とする・金額照合・期限後入金の自動返金）
+- [ ] 予約ジョブ ＋ 定期スイープの二重化 → `orders/service.py`
+- [ ] ステートレスな API サーバー（台数を増やせる理由）
+
+## 8. 運用・観測
+
+- [ ] 構造化ログ（JSON）と request_id・trace_id → `core/logging.py`
+- [ ] Prometheus メトリクス（Counter / Histogram / Gauge・ラベル設計）→ `infra/metrics.py`
+- [ ] 分散トレーシング（OpenTelemetry → Jaeger）→ `infra/tracing.py`
+- [ ] ヘルスチェックとコンテナのヘルスチェック → `docker-compose.yml`
+- [ ] ワーカーのグレースフルシャットダウン（SIGTERM）→ `worker.py`
+- [ ] 古いデータの定期削除 → `worker.py periodic`
+- [ ] Nginx の役割 → `infra/nginx.conf`
+- [ ] マルチステージビルド・非 root ユーザー → `Dockerfile`
+- [ ] CI（サービスコンテナで本物の DB を使うテスト）→ `.github/workflows/ci.yml`
+- [ ] 本番運用で気をつけること → `docs/PRODUCTION.md`
 
 ## 9. テスト
 
-- [ ] 実 DB を使った API テスト（生 SQL ごと検証）→ `tests/conftest.py`
-- [ ] テストごとに TRUNCATE してデータを独立させる
-- [ ] `httpx.AsyncClient` + `ASGITransport` でサーバーを立てずにテスト
-- [ ] 正常系だけでなく「権限がない」「競合する」「攻撃される」ケースを書く → `test_crud_and_authz.py`, `test_security.py`
+- [ ] 実 DB・実 Redis を使うテストとテストごとのデータ初期化 → `tests/conftest.py`
+- [ ] 外部 HTTP の差し替え（RoutingTransport）
+- [ ] ワーカー処理をテストで動かす（`process_all`）
+- [ ] 並行処理のテスト（`asyncio.gather` で同時注文）→ `test_checkout.py`
+- [ ] 時間に依存する処理のテスト（期限を過去にずらす）
+- [ ] DNS の差し替え（monkeypatch）→ `test_platform.py`
+- [ ] WebSocket のテスト（httpx-ws）
+- [ ] 純粋関数の単体テスト → `test_pricing.py`
 
-## 10. フロントエンド（Next.js）
+## 10. フロントエンド
 
-- [ ] App Router のファイル構成（`app/projects/[id]/page.tsx` → `/projects/123`）
-- [ ] `"use client"` とクライアントコンポーネント
-- [ ] `useParams` / `useRouter` / `useSearchParams`（と Suspense の必要性）
-- [ ] Context でログイン状態を共有 → `lib/auth-context.tsx`
-- [ ] API レスポンスに TypeScript の型を付ける → `lib/api.ts`
-- [ ] rewrites によるプロキシ → `next.config.ts`
-- [ ] フロント側のセキュリティヘッダー・CSP
+- [ ] App Router のファイル構成と動的ルート `[id]`
+- [ ] `layout.tsx` で共通 UI とデータを子ページに渡す（Context）→ `app/seller/[shopId]/layout.tsx`
+- [ ] 認証状態の Context・ページ再読み込み時のセッション復元
+- [ ] 冪等キーを画面表示時に 1 回だけ作る → `app/checkout/page.tsx`
+- [ ] WebSocket の再接続（指数バックオフ）→ `lib/notifications.tsx`
+- [ ] Authorization ヘッダー付きのファイルダウンロード → `lib/api.ts download`
+- [ ] SVG で棒グラフ（ホバー・表で見る）→ `components/BarChart.tsx`
+- [ ] Next.js の rewrites / CSP
 
 ---
 
-## 改造課題（手を動かして定着させる）
+## 改造課題
 
-難易度: ★ 簡単 〜 ★★★ 難しい
+★ 簡単 〜 ★★★ 難しい。それぞれ「マイグレーション → repo → service → router → テスト → 画面」の順で。
 
-1. ★ タスクに `labels`（文字列）列を追加する（マイグレーション `002_*.sql` → schema → repo → service → router → テスト）
-2. ★ `GET /api/users/me/tasks`：自分が担当のタスクを全プロジェクト横断で取得する
-3. ★ プロジェクト一覧に `q`（名前の部分一致）検索を追加する
-4. ★★ 監査ログを閲覧する管理者用 API `GET /api/admin/audit-logs` を作る（ページネーション・action で絞り込み）
-5. ★★ ページネーションを `OFFSET` 方式から**キーセット方式**（`WHERE id < $cursor`）に変える
-6. ★★ プロジェクトメンバーの役割を変更する API（member → owner の移譲）をトランザクションで実装する
-7. ★★ 「タスクを削除」を**論理削除**（`deleted_at` 列）に変え、一覧から除外する
-8. ★★ レート制限を Redis に置き換える（docker-compose に redis を追加）
-9. ★★★ メール認証（登録直後は `is_verified=false`、確認トークン付き URL で有効化）を実装する
-10. ★★★ パスワードリセット（期限付きの使い捨てトークンをハッシュで保存）を実装する
-11. ★★★ bcrypt を `run_in_threadpool` で実行し、ログイン API を負荷試験（locust など）で比較する
-12. ★★★ 同じ機能を SQLAlchemy（ORM）で書き直して、生 SQL との違いを比較する
+1. ★ お気に入り（wishlist）機能：`wishlists` テーブル、追加・削除・一覧 API
+2. ★ 商品一覧に「ショップで絞り込む」をフロントに追加（API は対応済み）
+3. ★ 注文一覧 API に「期間で絞り込む」を追加
+4. ★★ ポイント機能：注文金額の 1% を付与し、次回の支払いに使える（残高は台帳方式で）
+5. ★★ 在庫が戻ったらメール通知（「入荷待ち」登録 → `inventory.changed` イベントを購読）
+6. ★★ レビューに「参考になった」ボタン（同じ人は 1 回まで・集計列の非正規化）
+7. ★★ PostgreSQL の Row Level Security（RLS）で、`SET app.shop_id` によるテナント分離を DB 側でも強制する
+8. ★★ `/api/v2/products` を作り、レスポンス形式を変える（v1 は残し、`Deprecation` ヘッダーを付ける）
+9. ★★★ 全文検索を Meilisearch / OpenSearch に切り出し、`product.*` イベントでインデックスを同期する
+10. ★★★ 決済を Stripe のテストモードに置き換える（`PaymentProvider` の Strategy を追加）
+11. ★★★ ジョブキューを Redis Streams か SQS に置き換え、`infra/jobs.py` のインターフェースはそのままにする
+12. ★★★ 注文モジュールを別サービス（別プロセス・別 DB）に切り出し、Outbox のイベントで連携する
