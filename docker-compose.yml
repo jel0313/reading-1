@@ -1,0 +1,41 @@
+# 起動:  docker compose up --build
+#   フロント: http://localhost:3000   API仕様書: http://localhost:8000/docs
+# サンプルデータ投入:  docker compose exec backend python -m scripts.seed
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app        # 学習用。本番では必ず強いパスワードを secrets で渡す
+      POSTGRES_DB: taskboard
+    ports: ["5432:5432"]
+    volumes: [db-data:/var/lib/postgresql/data]
+    healthcheck:                    # DB が「接続を受け付けられる」まで backend の起動を待たせる
+      test: ["CMD-SHELL", "pg_isready -U app -d taskboard"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  backend:
+    build: ./backend
+    environment:
+      ENV: development
+      DATABASE_URL: postgresql://app:app@db:5432/taskboard
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}
+      COOKIE_SECURE: "false"
+      CORS_ORIGINS: http://localhost:3000
+      ALLOWED_HOSTS: localhost,127.0.0.1,backend
+    ports: ["8000:8000"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://backend:8000   # Next.js の rewrites の転送先（ビルド時に埋め込まれる）
+    ports: ["3000:3000"]
+    depends_on: [backend]
+
+volumes:
+  db-data:

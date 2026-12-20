@@ -1,0 +1,12 @@
+# --- Web フレームワーク ---
+fastapi==0.168.3          # API フレームワーク本体
+uvicorn[standard]==0.54.0 # ASGI サーバー（FastAPI を動かす）
+python-multipart==0.0.32  # フォーム(x-www-form-urlencoded)の受信。/login で使用
+# --- 設定・バリデーション ---
+pydantic[email]==2.13.5   # 型定義とバリデーション（email-validator 同梱）
+pydantic-settings==2.16.4 # 環境変数 → 設定オブジェクト
+# --- DB ---
+asyncpg==0.32.0           # PostgreSQL 非同期ドライバ（生SQL）
+# --- 認証・セキュリティ ---
+PyJWT==2.15.0             # JWT の発行・検証
+bcrypt==5.1.0             # パスワードハッシュ
