@@ -37,7 +37,7 @@ flowchart LR
 
 - [ ] アプリの組み立て（ルーター登録・ミドルウェア・例外ハンドラー） — `app/main.py`
 - [ ] `lifespan`（起動時に DB 接続プールを作り、終了時に閉じる） — `app/main.py`
-- [ ] `APIRouter` と `prefix` で URL をまとめる — `app/main.py` `API_ROUTERS`
+- [ ] `APIRouter` と `include_router(..., prefix="/api/v1")` で機能ごとのルーターを 1 つずつ登録する（URL → どのファイルのコントローラーか） — `app/main.py` `create_app()`
 - [ ] パスパラメーター・クエリパラメーターの型と制約（`Annotated[int, Path(ge=1)]`、`Query(max_length=…)`） — `app/modules/nodes/router.py`
 - [ ] `Literal` で許可する値を限定（`sort: Literal["name", "-utilization"]`） — `app/modules/links/router.py`
 - [ ] `Depends` による依存関係の注入（DB 接続・ログイン中の人） — `app/api/deps.py`

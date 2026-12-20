@@ -62,6 +62,20 @@ sequenceDiagram
     MW-->>C: HTTP/1.1 200 OK
 ```
 
+### URL から、処理するコードを探す
+
+```mermaid
+flowchart LR
+    REQ["PATCH /api/v1/nodes/22"] --> MAIN["app/main.py<br/>app.include_router(nodes_router, prefix='/api/v1')"]
+    MAIN --> CTRL["app/modules/nodes/router.py<br/>@router.patch('/nodes/{node_id}')<br/>def update_node()"]
+    CTRL --> SVC["service.py<br/>update_node()"]
+    SVC --> REPO["repo.py<br/>UPDATE nodes ..."]
+```
+
+1. `app/main.py` の `create_app()` で、機能ごとのルーターを `app.include_router(...)` で 1 つずつ登録している（コメントにそのルーターが受け持つ URL を書いてある）
+2. 各 `router.py` の中では、`@router.get(...)` / `@router.patch(...)` のように **1 つの URL に 1 つの関数**（コントローラー）を書いている
+3. 全 URL と処理する関数の対応表は [API_ENDPOINTS.md](API_ENDPOINTS.md)
+
 ### 各段の役割
 
 | 段 | ファイル | やること | 失敗したら |

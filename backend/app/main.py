@@ -50,10 +50,7 @@ async def lifespan(app: FastAPI):
     await close_pool()    # 終了時: 接続を閉じる
 
 
-# 機能ごとのルーター（URL とそれを処理する関数の対応表）。/api/v1 の下にまとめて登録する
-API_PREFIX = "/api/v1"
-API_ROUTERS = (auth_router, dashboard_router, facilities_router, nodes_router, links_router, topology_router,
-               telemetry_router, alarms_router, masks_router, admin_router)
+API_PREFIX = "/api/v1"   # すべての業務 API の URL の頭に付く（/api/v1/nodes など）
 
 
 def create_app() -> FastAPI:
@@ -79,10 +76,56 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(app)
 
-    api = APIRouter(prefix=API_PREFIX)
-    for r in API_ROUTERS:
-        api.include_router(r)
-    app.include_router(api)
+    # ------------------------------------------------------------ ルーティング（URL → コントローラー）
+    # リクエストの URL を見て、どのファイルの関数（コントローラー）が処理するかをここで決める。
+    # 各ファイルの中では @router.get("/nodes/{node_id}") のように、1 つの URL に 1 つの関数を書いている。
+    # 例: GET /api/v1/nodes/22 → nodes_router → app/modules/nodes/router.py の get_node()
+
+    # 認証: POST /auth/login, /auth/refresh, /auth/logout, /auth/password, GET /auth/me
+    #   → app/modules/auth/router.py
+    app.include_router(auth_router, prefix=API_PREFIX)
+
+    # ダッシュボード: GET /dashboard
+    #   → app/modules/dashboard/router.py
+    app.include_router(dashboard_router, prefix=API_PREFIX)
+
+    # エリア・局舎: GET/POST /areas, PATCH/DELETE /areas/{id}, GET/POST /sites, GET/PATCH/DELETE /sites/{id}
+    #   → app/modules/facilities/router.py
+    app.include_router(facilities_router, prefix=API_PREFIX)
+
+    # ノード・インターフェース: GET/POST /nodes, POST /nodes/bulk, GET/PATCH/DELETE /nodes/{id},
+    #   GET/POST /nodes/{id}/interfaces, PATCH/DELETE /interfaces/{id}
+    #   → app/modules/nodes/router.py（→ service.py → repo.py の順に処理が進む）
+    app.include_router(nodes_router, prefix=API_PREFIX)
+
+    # リンク: GET /link-types, GET/POST /links, GET/PATCH/DELETE /links/{id}
+    #   → app/modules/links/router.py
+    app.include_router(links_router, prefix=API_PREFIX)
+
+    # トポロジー: GET /topology, /topology/path, /nodes/{id}/upstream, /nodes/{id}/impact
+    #   → app/modules/topology/router.py
+    app.include_router(topology_router, prefix=API_PREFIX)
+
+    # 観測データ: POST /telemetry/traffic, /telemetry/node-kpis,
+    #   GET /links/{id}/traffic, /nodes/{id}/kpis, /telemetry/top-links
+    #   → app/modules/telemetry/router.py
+    app.include_router(telemetry_router, prefix=API_PREFIX)
+
+    # アラーム: GET /alarm-types, GET/POST /alarms, POST /alarms/clear, /alarms/batch, /alarms/ack,
+    #   GET /alarms/export.csv, GET /alarms/{id}, POST /alarms/{id}/ack|unack|clear|comments
+    #   → app/modules/alarms/router.py（発報・抑止の中身は engine.py）
+    app.include_router(alarms_router, prefix=API_PREFIX)
+
+    # 障害マスク: GET/POST /masks, POST /masks/preview, GET/PATCH /masks/{id}, POST /masks/{id}/cancel
+    #   → app/modules/masks/router.py
+    app.include_router(masks_router, prefix=API_PREFIX)
+
+    # 管理: /admin/users, /admin/api-keys, /admin/audit-logs, GET /thresholds, PUT /thresholds/{metric}
+    #   → app/modules/admin/router.py
+    app.include_router(admin_router, prefix=API_PREFIX)
+
+    # 運用: GET /health/live, /health/ready, /metrics（/api/v1 は付けない。監視ツールが呼ぶ）
+    #   → このファイルの下のほう
     app.include_router(ops)
     return app
 

@@ -7,7 +7,21 @@ from collections import defaultdict
 from pathlib import Path
 
 from app.core.errors import ErrorCode
-from app.main import API_PREFIX, API_ROUTERS, ops
+from app.main import API_PREFIX, ops
+from app.modules.admin.router import router as admin_router
+from app.modules.alarms.router import router as alarms_router
+from app.modules.auth.router import router as auth_router
+from app.modules.dashboard.router import router as dashboard_router
+from app.modules.facilities.router import router as facilities_router
+from app.modules.links.router import router as links_router
+from app.modules.masks.router import router as masks_router
+from app.modules.nodes.router import router as nodes_router
+from app.modules.telemetry.router import router as telemetry_router
+from app.modules.topology.router import router as topology_router
+
+# app/main.py で include_router しているものと同じ並び
+API_ROUTERS = (auth_router, dashboard_router, facilities_router, nodes_router, links_router, topology_router,
+               telemetry_router, alarms_router, masks_router, admin_router)
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 
