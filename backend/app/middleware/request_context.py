@@ -13,9 +13,9 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
-from app.api.exception_handlers import error_json
 from app.core.context import request_id_var
 from app.core.errors import ErrorCode
+from app.core.exception_handlers import error_json
 from app.infra.metrics import HTTP_LATENCY, HTTP_REQUESTS
 
 logger = logging.getLogger("app.access")

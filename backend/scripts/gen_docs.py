@@ -6,22 +6,22 @@
 from collections import defaultdict
 from pathlib import Path
 
+from app.controllers.admin_controller import router as admin_router
+from app.controllers.alarm_controller import router as alarm_router
+from app.controllers.auth_controller import router as auth_router
+from app.controllers.dashboard_controller import router as dashboard_router
+from app.controllers.facility_controller import router as facility_router
+from app.controllers.link_controller import router as link_router
+from app.controllers.mask_controller import router as mask_router
+from app.controllers.node_controller import router as node_router
+from app.controllers.telemetry_controller import router as telemetry_router
+from app.controllers.topology_controller import router as topology_router
 from app.core.errors import ErrorCode
 from app.main import API_PREFIX, ops
-from app.modules.admin.router import router as admin_router
-from app.modules.alarms.router import router as alarms_router
-from app.modules.auth.router import router as auth_router
-from app.modules.dashboard.router import router as dashboard_router
-from app.modules.facilities.router import router as facilities_router
-from app.modules.links.router import router as links_router
-from app.modules.masks.router import router as masks_router
-from app.modules.nodes.router import router as nodes_router
-from app.modules.telemetry.router import router as telemetry_router
-from app.modules.topology.router import router as topology_router
 
 # app/main.py で include_router しているものと同じ並び
-API_ROUTERS = (auth_router, dashboard_router, facilities_router, nodes_router, links_router, topology_router,
-               telemetry_router, alarms_router, masks_router, admin_router)
+API_ROUTERS = (auth_router, dashboard_router, facility_router, node_router, link_router, topology_router,
+               telemetry_router, alarm_router, mask_router, admin_router)
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 

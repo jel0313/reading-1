@@ -31,7 +31,7 @@ import asyncpg
 
 from app.core.config import get_settings
 from app.core.security import hash_password, hash_token
-from app.modules.alarms import engine
+from app.services import alarm_engine as engine
 
 DEFAULT_SIM_KEY = "nk_devsim01_local-development-only-simulator-key"
 PASSWORD = "Password123"

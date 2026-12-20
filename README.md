@@ -98,11 +98,17 @@ npm run typecheck && npm run build
 
 ## ディレクトリ
 
+1 本のリクエストは、どの機能も **コントローラー → サービス → リポジトリ → PostgreSQL** の順に進みます。
+
 ```text
 backend/
-  app/main.py            入口（ミドルウェア・ルーターの登録）
-  app/api/               認証の依存関係・ETag・ページング・エラー変換
-  app/modules/<機能>/     router.py（URL と処理）・schemas.py（入出力の型）・service.py / repo.py（業務と SQL）
+  app/main.py            入口（ミドルウェアの登録・コントローラーを 1 つずつ include_router）
+  app/controllers/       ① コントローラー層: URL → 関数。ステータス・ヘッダーを決める（HTTP のことだけ）
+  app/services/          ② サービス層: 業務のルール・トランザクション・エラーコード
+  app/repositories/      ③ リポジトリ層: 生の SQL。結果をモデルに詰めて返す
+  app/models/            ④ モデル層: DB から取り出したデータの形（dataclass）
+  app/schemas/           ⑤ スキーマ層: API の入出力の形（Pydantic）
+  app/dependencies.py    Depends の部品（DB 接続・ログイン中の人・権限）
   app/db/migrations/     表・ビュー・関数・トリガーの SQL
   scripts/               seed.py（サンプルデータ）・simulate.py（API を呼ぶ側）・gen_docs.py
   tests/                 pytest

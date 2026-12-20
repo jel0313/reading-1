@@ -10,8 +10,8 @@
 """
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.api.exception_handlers import error_json
 from app.core.errors import ErrorCode
+from app.core.exception_handlers import error_json
 
 
 class _TooLarge(Exception):

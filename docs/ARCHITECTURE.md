@@ -18,8 +18,9 @@ flowchart LR
     end
     subgraph fastapi[FastAPI :8000]
         MW[ミドルウェア]
-        ROUTERS[ルーター<br/>app/modules/*/router.py]
-        ENGINE[アラームエンジン<br/>app/modules/alarms/engine.py]
+        CTRL[コントローラー<br/>app/controllers]
+        SVC[サービス<br/>app/services]
+        REPO[リポジトリ<br/>app/repositories]
     end
     DB[(PostgreSQL<br/>表・ビュー・関数・トリガー)]
     SIM[収集装置・EMS<br/>scripts/simulate.py]
@@ -27,15 +28,13 @@ flowchart LR
     UI --> PAGES
     UI -- fetch /api/... --> PROXY --> MW
     SIM -- X-API-Key --> MW
-    MW --> ROUTERS --> ENGINE
-    ROUTERS --> DB
-    ENGINE --> DB
+    MW --> CTRL --> SVC --> REPO -- 生の SQL --> DB
 ```
 
 | 使っているもの | 何に使うか |
 |---|---|
 | **FastAPI** | URL と関数の対応（ルーティング）・依存関係の注入（`Depends`）・入出力の検証・OpenAPI 仕様書の自動生成 |
-| **Pydantic** | リクエスト本文・クエリの型チェック（`app/modules/*/schemas.py`）。レスポンスの形も決める（`response_model`） |
+| **Pydantic** | リクエスト本文・クエリの型チェック（`app/schemas/*.py`）。レスポンスの形も決める（`response_model`） |
 | **pydantic-settings** | 環境変数を型付きの設定に変換（`app/core/config.py`）。本番で危ない設定なら起動しない |
 | **asyncpg** | PostgreSQL ドライバー。ORM を使わず **生の SQL** を書く（`$1` のプレースホルダーで SQL インジェクションを防ぐ） |
 | **PyJWT** | アクセストークン（JWT）の作成・検証（`app/core/security.py`） |
@@ -49,24 +48,58 @@ flowchart LR
 
 ```text
 backend/app/
-├── main.py                 アプリの組み立て（ミドルウェア・ルーター・ヘルスチェック）
-├── core/                   設定・エラーコード・権限・パスワード/JWT・ログ
-├── api/                    全機能で使う部品（認証の依存関係・ETag・ページング・エラー変換・SQL 組み立て）
-├── middleware/             request_id・セキュリティヘッダー・サイズ上限
-├── db/                     コネクションプール・マイグレーション・SQL ファイル（001〜004）
-├── infra/                  監査ログ・メトリクス・レート制限
-└── modules/                機能ごと（1 機能 = 1 フォルダー）
-    ├── auth/               ログイン・トークン更新・ログアウト
-    ├── facilities/         エリア・局舎
-    ├── nodes/              ノード・インターフェース（router / schemas / service / repo に分割した例）
-    ├── links/              リンク
-    ├── topology/           つながりの計算（上流・影響範囲・経路）
-    ├── telemetry/          観測データの取り込みと集計
-    ├── alarms/             アラーム（engine.py が発報・集約・抑止の中心）
-    ├── masks/              障害マスク
-    ├── dashboard/          トップ画面用の集計
-    └── admin/              利用者・API キー・しきい値・監査ログ
+├── main.py              アプリの組み立て（ミドルウェア・コントローラーの登録・ヘルスチェック）
+├── dependencies.py      Depends で使う部品（DB 接続・ログイン中の人・権限チェック・レート制限）
+│
+├── controllers/         ① コントローラー層: HTTP の入口と出口（URL → 関数、ステータス・ヘッダー）
+│   ├── node_controller.py      @router.get("/nodes") … などを 1 つずつ書いている
+│   ├── alarm_controller.py  …  （機能ごとに 1 ファイル。全 10 ファイル）
+│   └── http.py                 ETag / If-Match / Location の部品
+├── services/            ② サービス層: 業務のルール・トランザクション・エラーコード
+│   ├── node_service.py
+│   ├── alarm_engine.py         アラームの発報・集約・根本原因の抑止（このシステムの中心）
+│   ├── alarm_service.py …
+│   └── audit.py                監査ログを残す
+├── repositories/        ③ リポジトリ層: SQL だけ（結果はモデルに詰めて返す）
+│   ├── node_repository.py
+│   ├── alarm_repository.py …
+│   └── sql_builder.py          WHERE 句・UPDATE 文を安全に組み立てる
+├── models/              ④ モデル層: DB から取り出したデータの形（dataclass）
+│   ├── base.py                 DB の行 → dataclass の変換（Model.from_record）
+│   └── node.py, alarm.py …
+├── schemas/             ⑤ スキーマ層: API のリクエスト・レスポンスの形（Pydantic）
+│   ├── common.py               InputModel（知らない項目を拒否）・ページング・エラーの形
+│   └── node.py, alarm.py …
+│
+├── core/                設定・エラーコード・権限表・パスワード/JWT・ログ・例外 → JSON の変換・カーソル
+├── middleware/          request_id・セキュリティヘッダー・サイズ上限
+├── db/                  コネクションプール・マイグレーション・SQL ファイル（001〜004）
+└── infra/               メトリクス・レート制限
 ```
+
+### 層の依存の向き
+
+```mermaid
+flowchart LR
+    CT[controllers] --> SV[services] --> RP[repositories] --> DB[(PostgreSQL)]
+    CT --> SC[schemas]
+    SV --> SC
+    SV --> MD[models]
+    RP --> MD
+    CT --> MD
+```
+
+- 矢印は「使う」向き。逆向き（リポジトリがサービスを呼ぶ、サービスが FastAPI を import する など）はしない
+- コントローラーはリポジトリを直接使わない（必ずサービスを通す）
+- サービスは入力スキーマ（`NodeIn` など、検証済みの値）を受け取り、モデルを返す。モデル → レスポンスの形への変換は FastAPI が `response_model` で行う
+
+| ファイルの組み合わせ（ノードの例） | 中身 |
+|---|---|
+| `controllers/node_controller.py` | `GET /nodes` `POST /nodes` `PATCH /nodes/{id}` … と、それぞれのステータス・ヘッダー |
+| `services/node_service.py` | 重複・存在しない局舎のエラー、楽観ロックの判定、一括登録の SAVEPOINT |
+| `repositories/node_repository.py` / `interface_repository.py` | `SELECT` / `INSERT` / `UPDATE ... WHERE version = $2` |
+| `models/node.py` | `Node` `Interface` `NodeDetail`（DB から取り出した形） |
+| `schemas/node.py` | `NodeIn` `NodeUpdate` `NodeOut`（API の形・入力チェック） |
 
 ---
 
@@ -124,7 +157,7 @@ flowchart BT
 
 ## 3. アラームの処理
 
-EMS やしきい値判定からアラームが届いたときの流れです（`app/modules/alarms/engine.py` の `raise_alarm()`）。
+EMS やしきい値判定からアラームが届いたときの流れです（`app/services/alarm_engine.py` の `raise_alarm()`。SQL は `app/repositories/alarm_repository.py`）。
 
 ```mermaid
 flowchart TD

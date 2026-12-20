@@ -42,38 +42,77 @@ sequenceDiagram
     autonumber
     participant C as クライアント
     participant MW as ミドルウェア<br/>app/middleware/*
-    participant DEP as 依存関係（Depends）<br/>app/api/deps.py
-    participant R as ルーター<br/>app/modules/nodes/router.py
-    participant S as サービス<br/>app/modules/nodes/service.py
+    participant DEP as 依存関係<br/>app/dependencies.py
+    participant CT as コントローラー<br/>node_controller.py
+    participant SV as サービス<br/>node_service.py
+    participant RP as リポジトリ<br/>node_repository.py
     participant DB as PostgreSQL
 
     C->>MW: PATCH /api/v1/nodes/22<br/>Authorization / If-Match / JSON 本文
     Note over MW: request_id を採番・サイズ上限・<br/>Host 検証・CORS
     MW->>DEP: 
-    Note over DEP: ① JWT を検証して「誰か」を特定<br/>② その人の権限（facility:write）を確認<br/>③ DB 接続を 1 本借りる
-    DEP->>R: actor, conn
-    Note over R: ④ 本文を Pydantic で検証（型・形式）<br/>⑤ If-Match ヘッダーを読む
-    R->>S: update_node(conn, id, data, if_match)
-    S->>DB: UPDATE nodes SET ... WHERE id=$1 AND version=$2<br/>RETURNING *
-    DB-->>S: 更新後の行（0 行なら版が古い）
-    S-->>R: 結果（または AppError）
-    R-->>MW: 200 + JSON + ETag: "v2"
+    Note over DEP: ① JWT を検証して「誰か」を特定（auth_service）<br/>② 権限（facility:write）を確認<br/>③ DB 接続を 1 本借りる
+    DEP->>CT: actor, conn
+    Note over CT: ④ 本文をスキーマ（NodeUpdate）で検証<br/>⑤ If-Match ヘッダーを読む
+    CT->>SV: update_node(conn, actor, 22, version=1, data)
+    Note over SV: ⑥ トランザクション開始
+    SV->>RP: update_if_version(conn, 22, 1, 変更する項目)
+    RP->>DB: UPDATE nodes SET ... WHERE id=$1 AND version=$2
+    DB-->>RP: UPDATE 1（0 なら版が古い）
+    RP-->>SV: True / False
+    Note over SV: False なら AppError(PRECONDITION_FAILED)<br/>True なら監査ログを残してコミット
+    SV->>RP: find_by_id(conn, 22)
+    RP->>DB: SELECT ... FROM nodes JOIN ...
+    DB-->>RP: 行
+    RP-->>SV: モデル Node（dataclass）
+    SV-->>CT: モデル NodeDetail
+    Note over CT: ⑦ ETag: "v2" を付ける<br/>⑧ response_model（スキーマ）の形に変換
+    CT-->>MW: 200 + JSON + ETag: "v2"
     Note over MW: セキュリティヘッダー付与・<br/>アクセスログ・メトリクス記録
     MW-->>C: HTTP/1.1 200 OK
 ```
+
+### 層の役割
+
+```mermaid
+flowchart TB
+    subgraph CT["コントローラー  app/controllers/*_controller.py"]
+        c1["URL → 関数（@router.patch）"] --> c2["パス・クエリ・ヘッダー・本文を受け取る"] --> c3["サービスを呼ぶ"] --> c4["ステータス・ヘッダーを決めて返す"]
+    end
+    subgraph SV["サービス  app/services/*_service.py"]
+        s1["業務のルールで判断<br/>（ダメなら AppError）"] --- s2["トランザクションの範囲を決める"] --- s3["監査ログを残す"]
+    end
+    subgraph RP["リポジトリ  app/repositories/*_repository.py"]
+        r1["SQL を実行"] --> r2["結果をモデルに詰めて返す"]
+    end
+    SC["スキーマ  app/schemas<br/>API の入出力の形（Pydantic）"] -.使う.- CT
+    MD["モデル  app/models<br/>DB から取り出したデータの形（dataclass）"] -.使う.- SV
+    MD -.使う.- RP
+    CT --> SV --> RP
+```
+
+| 層 | 知っていること | 知らないこと（書いてはいけないこと） |
+|---|---|---|
+| コントローラー | HTTP（URL・ステータス・ヘッダー）、スキーマ | SQL、業務のルール、リポジトリ |
+| サービス | 業務のルール、トランザクション、エラーコード | HTTP（FastAPI）、SQL の書き方 |
+| リポジトリ | SQL、テーブル・列の名前 | エラーコード、HTTP。見つからなければ None を返すだけ |
+| モデル | DB から取り出したデータの形 | 他の層 |
+| スキーマ | API の入出力の形・入力チェック | DB |
+
+こう分けると、たとえば「SQL を変えたい」ときはリポジトリだけ、「エラーの条件を変えたい」ときはサービスだけを読めばよくなります。
 
 ### URL から、処理するコードを探す
 
 ```mermaid
 flowchart LR
-    REQ["PATCH /api/v1/nodes/22"] --> MAIN["app/main.py<br/>app.include_router(nodes_router, prefix='/api/v1')"]
-    MAIN --> CTRL["app/modules/nodes/router.py<br/>@router.patch('/nodes/{node_id}')<br/>def update_node()"]
-    CTRL --> SVC["service.py<br/>update_node()"]
-    SVC --> REPO["repo.py<br/>UPDATE nodes ..."]
+    REQ["PATCH /api/v1/nodes/22"] --> MAIN["app/main.py<br/>app.include_router(node_router, prefix='/api/v1')"]
+    MAIN --> CTRL["controllers/node_controller.py<br/>@router.patch('/nodes/{node_id}')<br/>update_node()"]
+    CTRL --> SVC["services/node_service.py<br/>update_node()"]
+    SVC --> REPO["repositories/node_repository.py<br/>update_if_version()"]
 ```
 
-1. `app/main.py` の `create_app()` で、機能ごとのルーターを `app.include_router(...)` で 1 つずつ登録している（コメントにそのルーターが受け持つ URL を書いてある）
-2. 各 `router.py` の中では、`@router.get(...)` / `@router.patch(...)` のように **1 つの URL に 1 つの関数**（コントローラー）を書いている
+1. `app/main.py` の `create_app()` で、機能ごとのルーターを `app.include_router(...)` で 1 つずつ登録している（コメントにそのルーターが受け持つ URL とファイルを書いてある）
+2. 各コントローラーの中では、`@router.get(...)` / `@router.patch(...)` のように **1 つの URL に 1 つの関数**を書いている
 3. 全 URL と処理する関数の対応表は [API_ENDPOINTS.md](API_ENDPOINTS.md)
 
 ### 各段の役割
@@ -84,13 +123,14 @@ flowchart LR
 | | `app/middleware/body_size.py` | 本文が大きすぎたら中身を読まずに断る | 413 `REQUEST_TOO_LARGE` |
 | | `app/middleware/security_headers.py` | `X-Content-Type-Options` などをすべての応答に付ける | — |
 | | FastAPI 標準 `TrustedHostMiddleware` / `CORSMiddleware` | 知らないホスト名・他サイトからの呼び出しを断る | 400 / CORS エラー |
-| 依存関係 | `app/api/deps.py` `get_actor()` | トークン・API キーを検証して「誰か」を決める | 401 `AUTH_*` |
-| | `app/api/deps.py` `require(perm)` | 権限を確認する | 403 `PERMISSION_DENIED` |
+| 依存関係 | `app/dependencies.py` `get_actor()` → `app/services/auth_service.py` | トークン・API キーを検証して「誰か」を決める | 401 `AUTH_*` |
+| | `app/dependencies.py` `require(perm)` | 権限を確認する | 403 `PERMISSION_DENIED` |
 | | `app/db/pool.py` `get_conn()` | コネクションプールから DB 接続を借り、終わったら返す | 503 |
-| 入力検証 | `app/modules/*/schemas.py`（Pydantic） | 型・形式・範囲をチェック。知らない項目は拒否（`extra="forbid"`） | 422 `VALIDATION_ERROR` |
-| ルーター | `app/modules/*/router.py` | URL と関数の対応。HTTP の約束ごと（ステータス・ヘッダー）を担当 | — |
-| サービス・SQL | `app/modules/*/service.py` `repo.py` | 業務ルールと SQL | 404 / 409 / 412 / 422 |
-| 例外の変換 | `app/api/exception_handlers.py` | すべての例外を同じ形のエラー JSON に変換 | 500 `INTERNAL_ERROR`（詳細はログだけ） |
+| 入力検証 | `app/schemas/*.py`（Pydantic） | 型・形式・範囲をチェック。知らない項目は拒否（`extra="forbid"`） | 422 `VALIDATION_ERROR` |
+| コントローラー | `app/controllers/*_controller.py` | URL と関数の対応。HTTP の約束ごと（ステータス・ヘッダー）を担当 | — |
+| サービス | `app/services/*_service.py` | 業務ルール・トランザクション | 404 / 409 / 412 / 422 |
+| リポジトリ | `app/repositories/*_repository.py` | SQL（結果はモデルに詰める） | （制約違反はサービスが翻訳） |
+| 例外の変換 | `app/core/exception_handlers.py` | すべての例外を同じ形のエラー JSON に変換 | 500 `INTERNAL_ERROR`（詳細はログだけ） |
 
 > ミドルウェアは「玉ねぎの皮」のように重なっていて、リクエストは外 → 内、レスポンスは内 → 外の順に通ります。
 > 登録順は `app/main.py` の `create_app()` を見てください（後から `add_middleware` したものが外側）。
@@ -186,7 +226,7 @@ HTTP/1.1 412 Precondition Failed
           "details":[{"current_etag":"\"v2\""}], ...}}
 ```
 
-SQL 側は `UPDATE ... WHERE id = $1 AND version = $2` の 1 文だけ。0 行更新なら「版が古い」と判定します（`SELECT` してから `UPDATE` する 2 段階だと、その間に割り込まれる）。
+リポジトリの SQL は `UPDATE ... WHERE id = $1 AND version = $2` の 1 文だけ（`app/repositories/node_repository.py` `update_if_version()`）。0 行更新なら「版が古い」と判定します（`SELECT` してから `UPDATE` する 2 段階だと、その間に割り込まれる）。
 
 ### 3-4. 入力エラー（422）と業務ルールのエラー
 
