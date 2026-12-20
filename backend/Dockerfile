@@ -13,8 +13,6 @@ COPY . .
 USER appuser
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 8000
-# 同じイメージで API とワーカーの両方を動かす（docker-compose の command で切り替える）
-# 1 コンテナ = 1 プロセス。台数を増やすときはコンテナを増やす（docker compose up --scale api=3）
-# ※ --workers で複数プロセスにすると、Prometheus のメトリクスがプロセスごとにバラバラになるため
-#  --proxy-headers / --forwarded-allow-ips: Nginx が付ける X-Forwarded-For を信頼して実クライアント IP を使う
-CMD ["sh", "-c", "python -m app.infra.migrate && uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-server-header --proxy-headers --forwarded-allow-ips='*'"]
+# 起動時にマイグレーション（未適用の SQL だけ流す）→ API サーバー起動
+# 1 コンテナ = 1 プロセス。増やすときはコンテナを増やす（Prometheus のメトリクスがプロセスごとに分かれないように）
+CMD ["sh", "-c", "python -m app.db.migrate && uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-server-header --proxy-headers --forwarded-allow-ips='*'"]

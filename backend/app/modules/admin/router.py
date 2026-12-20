@@ -1,149 +1,181 @@
-"""
-管理画面 API（/api/v1/admin/*）。admin は全操作、support は閲覧のみ。
-
-見どころ:
-- generate_series で「売上 0 円の日」も含めた日別グラフ用データを作る
-- date_trunc による日単位の集計
-- デッドレター（失敗し続けたジョブ）の確認と再実行
-"""
+"""管理 API: 利用者・API キー・しきい値・監査ログ。"""
+import secrets
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 import asyncpg
-from fastapi import APIRouter, Path, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Path, Query, Response
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
-from app.api.deps import AdminUser, Conn, StaffUser
+from app.api.deps import Admin, Conn, Reader, ThresholdWriter
+from app.api.http import created
 from app.api.pagination import decode_cursor, paginate, parse_dt
-from app.api.schemas import CursorPage, InputModel, OffsetPage, errors
+from app.api.schemas import CursorPage, InputModel, errors
 from app.api.sql import Where
+from app.core import security
 from app.core.errors import AppError, ErrorCode
-from app.infra import cache, flags
+from app.core.permissions import API_KEY_SCOPES, Perm
 from app.infra.audit import audit
-from app.modules.catalog.repo import escape_like
-from app.modules.notifications.service import notify
-from app.modules.users import repo as users_repo
-from app.modules.users.schemas import UserOut
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+router = APIRouter(tags=["admin"])
 Id = Annotated[int, Path(ge=1)]
+Role = Literal["viewer", "operator", "engineer", "admin"]
 
 
-# ---------------------------------------------------------------- ダッシュボード
-@router.get("/dashboard")
-async def dashboard(_: StaffUser, conn: Conn, days: Annotated[int, Query(ge=7, le=90)] = 30) -> dict[str, Any]:
-    daily = await conn.fetch(
-        """
-        SELECT d::date AS day,
-               COALESCE(SUM(o.total), 0)::bigint AS gmv,
-               COUNT(o.id) AS orders
-        FROM generate_series(CURRENT_DATE - ($1::int - 1), CURRENT_DATE, interval '1 day') AS d
-        LEFT JOIN orders o ON date_trunc('day', o.paid_at) = d AND o.status NOT IN ('cancelled', 'refunded', 'pending_payment')
-        GROUP BY d ORDER BY d
-        """,
-        days,
-    )
-    by_status = await conn.fetch("SELECT status, COUNT(*) AS n FROM orders GROUP BY status ORDER BY n DESC")
-    top_products = await conn.fetch(
-        """SELECT oi.product_id, oi.product_name, SUM(oi.quantity) AS quantity, SUM(oi.line_total)::bigint AS revenue
-           FROM order_items oi JOIN orders o ON o.id = oi.order_id
-           WHERE o.paid_at >= now() - make_interval(days => $1) AND o.status NOT IN ('cancelled', 'refunded')
-           GROUP BY oi.product_id, oi.product_name ORDER BY revenue DESC LIMIT 10""",
-        days,
-    )
-    totals = await conn.fetchrow(
-        """SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM shops WHERE status = 'active') AS active_shops,
-                  (SELECT COUNT(*) FROM shops WHERE status = 'pending') AS pending_shops,
-                  (SELECT COUNT(*) FROM products WHERE status = 'published' AND deleted_at IS NULL) AS published_products,
-                  (SELECT COUNT(*) FROM jobs WHERE status = 'dead') AS dead_jobs,
-                  (SELECT COUNT(*) FROM outbox_events WHERE published_at IS NULL) AS outbox_backlog"""
-    )
-    return {"daily": [dict(r) for r in daily], "orders_by_status": [dict(r) for r in by_status],
-            "top_products": [dict(r) for r in top_products], "totals": dict(totals)}
+# ---------------------------------------------------------------- 利用者
+class UserIn(InputModel):
+    email: EmailStr
+    display_name: str = Field(min_length=1, max_length=50)
+    role: Role
+    password: str = Field(min_length=1, max_length=200)
 
 
-# ---------------------------------------------------------------- ユーザー
-class AdminUserUpdate(InputModel):
-    role: Literal["customer", "support", "admin"] | None = None
-    status: Literal["active", "suspended"] | None = None
+class UserUpdate(InputModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=50)
+    role: Role | None = None
+    is_active: bool | None = None
 
 
-@router.get("/users", response_model=OffsetPage[UserOut])
-async def list_users(_: StaffUser, conn: Conn, q: Annotated[str | None, Query(max_length=100)] = None,
-                     role: str | None = None, status: str | None = None,
-                     limit: Annotated[int, Query(ge=1, le=100)] = 20, offset: Annotated[int, Query(ge=0)] = 0):
-    w = Where()
-    if q:
-        w.add("(email::text ILIKE '%' || {} || '%' ESCAPE '\\' OR display_name ILIKE '%' || {} || '%' ESCAPE '\\')",
-              escape_like(q), escape_like(q))
-    if role:
-        w.add("role = {}", role)
-    if status:
-        w.add("status = {}", status)
-    lim, off = w.param(limit), w.param(offset)
-    rows = await conn.fetch(
-        f"SELECT {users_repo.PUBLIC}, COUNT(*) OVER() AS total_count FROM users WHERE {w.sql} ORDER BY id DESC LIMIT {lim} OFFSET {off}",
-        *w.params,
-    )
-    return OffsetPage(items=[dict(r) for r in rows], total=rows[0]["total_count"] if rows else 0, limit=limit, offset=offset)
-
-
-@router.patch("/users/{user_id}", response_model=UserOut, responses=errors(403, 404))
-async def update_user(user_id: Id, data: AdminUserUpdate, admin: AdminUser, conn: Conn):
-    fields = data.model_dump(exclude_none=True)
-    if user_id == admin.user_id and fields:
-        raise AppError(ErrorCode.PERMISSION_DENIED, "自分自身の権限・状態は変更できません。")
-    async with conn.transaction():
-        row = await users_repo.update(conn, user_id, fields)
-        if row is None:
-            raise AppError(ErrorCode.USER_NOT_FOUND)
-        if fields.get("status") == "suspended":
-            await users_repo.revoke_all_sessions(conn, user_id)  # 停止したら即ログアウト
-        await audit(conn, "admin.user_updated", actor_id=admin.user_id, ip=admin.ip, target_type="user", target_id=user_id, detail=fields)
-    return dict(row)
-
-
-# ---------------------------------------------------------------- ショップ審査
-class ShopAdminOut(BaseModel):
+class UserOut(BaseModel):
     id: int
-    slug: str
-    name: str
-    status: str
-    owner_id: int
-    owner_email: str
-    product_count: int
+    email: str
+    display_name: str
+    role: Role
+    is_active: bool
     created_at: datetime
 
 
-@router.get("/shops", response_model=list[ShopAdminOut])
-async def list_shops(_: StaffUser, conn: Conn, status: Literal["pending", "active", "suspended"] | None = None):
-    rows = await conn.fetch(
-        """SELECT s.id, s.slug, s.name, s.status, s.owner_id, u.email AS owner_email, s.created_at,
-                  (SELECT COUNT(*) FROM products p WHERE p.shop_id = s.id AND p.deleted_at IS NULL) AS product_count
-           FROM shops s JOIN users u ON u.id = s.owner_id WHERE ($1::text IS NULL OR s.status = $1) ORDER BY s.created_at DESC""",
-        status,
-    )
-    return [dict(r) for r in rows]
+@router.get("/admin/users", response_model=list[UserOut])
+async def list_users(_: Admin, conn: Conn):
+    return [dict(r) for r in await conn.fetch("SELECT id, email, display_name, role, is_active, created_at FROM users ORDER BY id")]
 
 
-class ShopStatusIn(InputModel):
-    status: Literal["active", "suspended"]
-    reason: str = Field(default="", max_length=500)
+@router.post("/admin/users", response_model=UserOut, status_code=201, responses=errors(409, 422))
+async def create_user(data: UserIn, actor: Admin, conn: Conn, response: Response):
+    security.validate_password_policy(data.password, data.email)
+    try:
+        row = await conn.fetchrow(
+            """INSERT INTO users (email, password_hash, display_name, role) VALUES ($1, $2, $3, $4)
+               RETURNING id, email, display_name, role, is_active, created_at""",
+            data.email, security.hash_password(data.password), data.display_name, data.role)
+    except asyncpg.UniqueViolationError:
+        raise AppError(ErrorCode.USER_EMAIL_ALREADY_EXISTS)
+    await audit(conn, "user.created", actor_id=actor.id, target_type="user", target_id=row["id"], detail={"role": data.role})
+    created(response, f"/api/v1/admin/users/{row['id']}")
+    return dict(row)
 
 
-@router.post("/shops/{shop_id}/status", response_model=list[ShopAdminOut], responses=errors(404))
-async def set_shop_status(shop_id: Id, data: ShopStatusIn, admin: AdminUser, conn: Conn):
+@router.patch("/admin/users/{user_id}", response_model=UserOut, responses=errors(403, 404))
+async def update_user(user_id: Id, data: UserUpdate, actor: Admin, conn: Conn):
+    if user_id == actor.id and (data.role not in (None, "admin") or data.is_active is False):
+        raise AppError(ErrorCode.PERMISSION_DENIED, "自分自身の権限変更・無効化はできません。")
     async with conn.transaction():
-        owner = await conn.fetchval("UPDATE shops SET status = $2 WHERE id = $1 RETURNING owner_id", shop_id, data.status)
-        if owner is None:
-            raise AppError(ErrorCode.SHOP_NOT_FOUND)
-        await audit(conn, "admin.shop_status", actor_id=admin.user_id, shop_id=shop_id, detail=data.model_dump())
-        title = "ショップが承認されました" if data.status == "active" else "ショップが停止されました"
-        await notify(conn, owner, "shop.status", title, data.reason, {"shop_id": shop_id})
-    # ショップの公開状態が変わると商品詳細の表示可否も変わるのでキャッシュを消す
-    ids = await conn.fetch("SELECT id FROM products WHERE shop_id = $1", shop_id)
-    await cache.invalidate(*[cache.product_key(r["id"]) for r in ids])
-    return await list_shops(admin, conn, None)
+        row = await conn.fetchrow(
+            """UPDATE users SET display_name = COALESCE($2, display_name), role = COALESCE($3, role),
+                                is_active = COALESCE($4, is_active)
+               WHERE id = $1 RETURNING id, email, display_name, role, is_active, created_at""",
+            user_id, data.display_name, data.role, data.is_active)
+        if row is None:
+            raise AppError(ErrorCode.USER_NOT_FOUND)
+        if data.is_active is False:  # 無効化したら即ログアウトさせる
+            await conn.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL", user_id)
+        await audit(conn, "user.updated", actor_id=actor.id, target_type="user", target_id=user_id,
+                    detail=data.model_dump(exclude_none=True))
+    return dict(row)
+
+
+# ---------------------------------------------------------------- API キー
+class ApiKeyIn(InputModel):
+    name: str = Field(min_length=1, max_length=50, examples=["SNMP poller 東京#1"])
+    scopes: list[Perm] = Field(min_length=1)
+
+    @field_validator("scopes")
+    @classmethod
+    def allowed(cls, v: list[Perm]) -> list[Perm]:
+        bad = [s.value for s in v if s not in API_KEY_SCOPES]
+        if bad:
+            raise ValueError(f"API キーに付与できない scope です: {bad}")
+        return sorted(set(v), key=lambda p: p.value)
+
+
+class ApiKeyOut(BaseModel):
+    id: int
+    name: str
+    prefix: str
+    scopes: list[str]
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
+class ApiKeyCreated(ApiKeyOut):
+    key: str  # 平文のキーはこの 1 回だけ返す（DB にはハッシュだけが残る）
+
+
+@router.get("/admin/api-keys", response_model=list[ApiKeyOut])
+async def list_keys(_: Admin, conn: Conn):
+    return [dict(r) for r in await conn.fetch(
+        "SELECT id, name, prefix, scopes, last_used_at, revoked_at, created_at FROM api_keys ORDER BY id DESC")]
+
+
+@router.post("/admin/api-keys", response_model=ApiKeyCreated, status_code=201, responses=errors(422))
+async def create_key(data: ApiKeyIn, actor: Admin, conn: Conn, response: Response):
+    prefix = secrets.token_hex(4)
+    raw = f"nk_{prefix}_{secrets.token_urlsafe(32)}"
+    row = await conn.fetchrow(
+        """INSERT INTO api_keys (name, prefix, key_hash, scopes, created_by) VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, name, prefix, scopes, last_used_at, revoked_at, created_at""",
+        data.name, prefix, security.hash_token(raw), [s.value for s in data.scopes], actor.id)
+    await audit(conn, "api_key.created", actor_id=actor.id, target_type="api_key", target_id=row["id"],
+                detail={"scopes": row["scopes"]})
+    created(response, f"/api/v1/admin/api-keys/{row['id']}")
+    return {**dict(row), "key": raw}
+
+
+@router.delete("/admin/api-keys/{key_id}", status_code=204, responses=errors(404))
+async def revoke_key(key_id: Id, actor: Admin, conn: Conn):
+    if not await conn.fetchval("UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING id", key_id):
+        raise AppError(ErrorCode.API_KEY_NOT_FOUND)
+    await audit(conn, "api_key.revoked", actor_id=actor.id, target_type="api_key", target_id=key_id)
+
+
+# ---------------------------------------------------------------- しきい値
+class ThresholdOut(BaseModel):
+    metric: str
+    alarm_type: str
+    warning: float   # 出力は数値で返す（Decimal のままだと JSON では文字列 "70" になる）
+    critical: float
+    updated_at: datetime
+
+
+class ThresholdIn(InputModel):
+    warning: Decimal = Field(ge=0)
+    critical: Decimal = Field(ge=0)
+
+    @model_validator(mode="after")
+    def order(self) -> "ThresholdIn":
+        if self.warning >= self.critical:
+            raise ValueError("warning は critical より小さくしてください。")
+        return self
+
+
+@router.get("/thresholds", response_model=list[ThresholdOut])
+async def list_thresholds(_: Reader, conn: Conn):
+    return [dict(r) for r in await conn.fetch("SELECT * FROM threshold_rules ORDER BY metric")]
+
+
+@router.put("/thresholds/{metric}", response_model=ThresholdOut, responses=errors(404, 422))
+async def put_threshold(metric: str, data: ThresholdIn, actor: ThresholdWriter, conn: Conn):
+    """PUT = 「この値で丸ごと置き換える」。同じリクエストを何回送っても結果は同じ（冪等）。"""
+    row = await conn.fetchrow(
+        "UPDATE threshold_rules SET warning = $2, critical = $3, updated_at = now() WHERE metric = $1 RETURNING *",
+        metric, data.warning, data.critical)
+    if row is None:
+        raise AppError(ErrorCode.ROUTE_NOT_FOUND, "しきい値の項目が存在しません。")
+    await audit(conn, "threshold.updated", actor_id=actor.id, target_type="threshold", target_id=metric,
+                detail={"warning": str(data.warning), "critical": str(data.critical)})
+    return dict(row)
 
 
 # ---------------------------------------------------------------- 監査ログ
@@ -151,7 +183,7 @@ class AuditOut(BaseModel):
     id: int
     actor_id: int | None
     actor_type: str
-    shop_id: int | None
+    actor_name: str | None
     action: str
     target_type: str | None
     target_id: str | None
@@ -161,94 +193,21 @@ class AuditOut(BaseModel):
     created_at: datetime
 
 
-@router.get("/audit-logs", response_model=CursorPage[AuditOut])
-async def audit_logs(_: StaffUser, conn: Conn, action: str | None = None, actor_id: int | None = None,
-                     shop_id: int | None = None, cursor: Annotated[str | None, Query(max_length=300)] = None,
+@router.get("/admin/audit-logs", response_model=CursorPage[AuditOut])
+async def audit_logs(_: Admin, conn: Conn, action: Annotated[str | None, Query(max_length=50)] = None,
+                     cursor: Annotated[str | None, Query(max_length=300)] = None,
                      limit: Annotated[int, Query(ge=1, le=200)] = 50):
     w = Where()
     if action:
-        w.add("action LIKE {} || '%' ESCAPE '\\'", escape_like(action))  # 前方一致（"order." で注文系すべて）
-    if actor_id:
-        w.add("actor_id = {}", actor_id)
-    if shop_id:
-        w.add("shop_id = {}", shop_id)
+        w.add("g.action LIKE {} || '%'", action.replace("%", "").replace("_", "\\_"))
     c = decode_cursor(cursor, {"created_at", "id"})
     if c:
-        w.add("(created_at, id) < ({}, {})", parse_dt(c["created_at"]), int(c["id"]))
+        w.add("(g.created_at, g.id) < ({}, {})", parse_dt(c["created_at"]), int(c["id"]))
     lim = w.param(limit + 1)
-    rows = await conn.fetch(f"SELECT * FROM audit_logs WHERE {w.sql} ORDER BY created_at DESC, id DESC LIMIT {lim}", *w.params)
+    rows = await conn.fetch(
+        f"""SELECT g.*, CASE g.actor_type WHEN 'user' THEN u.display_name ELSE k.name END AS actor_name
+            FROM audit_logs g LEFT JOIN users u ON g.actor_type = 'user' AND u.id = g.actor_id
+            LEFT JOIN api_keys k ON g.actor_type = 'api_key' AND k.id = g.actor_id
+            WHERE {w.sql} ORDER BY g.created_at DESC, g.id DESC LIMIT {lim}""", *w.params)
     items, nxt = paginate([dict(r) for r in rows], limit, ["created_at", "id"])
     return CursorPage(items=items, next_cursor=nxt)
-
-
-# ---------------------------------------------------------------- 機能フラグ
-class FlagIn(InputModel):
-    enabled: bool
-
-
-@router.get("/feature-flags")
-async def get_flags(_: StaffUser, conn: Conn) -> list[dict[str, Any]]:
-    return [dict(r) for r in await conn.fetch("SELECT key, enabled, description, updated_at FROM feature_flags ORDER BY key")]
-
-
-@router.put("/feature-flags/{key}", responses=errors(404))
-async def put_flag(key: str, data: FlagIn, admin: AdminUser, conn: Conn) -> dict[str, Any]:
-    if not await conn.fetchval("SELECT 1 FROM feature_flags WHERE key = $1", key):
-        raise AppError(ErrorCode.ROUTE_NOT_FOUND, "フラグが存在しません。")
-    await flags.set_flag(conn, key, data.enabled)
-    await audit(conn, "admin.flag_changed", actor_id=admin.user_id, target_type="flag", target_id=key, detail=data.model_dump())
-    return {"key": key, "enabled": data.enabled}
-
-
-# ---------------------------------------------------------------- ジョブ（デッドレターキュー）
-@router.get("/jobs")
-async def list_jobs(_: StaffUser, conn: Conn, status: Literal["queued", "running", "succeeded", "dead"] = "dead",
-                    limit: Annotated[int, Query(ge=1, le=200)] = 50) -> list[dict[str, Any]]:
-    rows = await conn.fetch(
-        "SELECT id, type, payload, status, attempts, max_attempts, run_at, last_error, created_at, finished_at "
-        "FROM jobs WHERE status = $1 ORDER BY id DESC LIMIT $2", status, limit)
-    return [dict(r) for r in rows]
-
-
-@router.post("/jobs/{job_id}/retry", responses=errors(404))
-async def retry_job(job_id: Id, admin: AdminUser, conn: Conn) -> dict[str, Any]:
-    """原因を直した後に、失敗したジョブをもう一度キューに戻す。"""
-    r = await conn.execute(
-        "UPDATE jobs SET status = 'queued', attempts = 0, run_at = now(), last_error = NULL WHERE id = $1 AND status = 'dead'", job_id)
-    if not r.endswith(" 1"):
-        raise AppError(ErrorCode.ROUTE_NOT_FOUND, "再実行できるジョブが見つかりません。")
-    await audit(conn, "admin.job_retried", actor_id=admin.user_id, target_type="job", target_id=job_id)
-    return {"id": job_id, "status": "queued"}
-
-
-# ---------------------------------------------------------------- カテゴリ管理
-class CategoryIn(InputModel):
-    name: str = Field(min_length=1, max_length=50)
-    slug: str = Field(pattern=r"^[a-z0-9-]{2,50}$")
-    parent_id: int | None = None
-    sort_order: int = 0
-
-
-@router.post("/categories", status_code=201, responses=errors(404, 409))
-async def create_category(data: CategoryIn, admin: AdminUser, conn: Conn) -> dict[str, Any]:
-    try:
-        row = await conn.fetchrow(
-            "INSERT INTO categories (name, slug, parent_id, sort_order) VALUES ($1, $2, $3, $4) RETURNING id, name, slug, parent_id",
-            data.name, data.slug, data.parent_id, data.sort_order)
-    except asyncpg.ForeignKeyViolationError:
-        raise AppError(ErrorCode.CATEGORY_NOT_FOUND)
-    except asyncpg.UniqueViolationError:
-        raise AppError(ErrorCode.CONFLICT, "この slug は既に使われています。")
-    await cache.invalidate(cache.CATEGORY_TREE_KEY)
-    return dict(row)
-
-
-@router.delete("/categories/{category_id}", status_code=204, responses=errors(404, 409))
-async def delete_category(category_id: Id, admin: AdminUser, conn: Conn):
-    try:
-        r = await conn.execute("DELETE FROM categories WHERE id = $1", category_id)
-    except asyncpg.ForeignKeyViolationError:  # 子カテゴリがある（ON DELETE RESTRICT）
-        raise AppError(ErrorCode.CONFLICT, "子カテゴリがあるため削除できません。")
-    if not r.endswith(" 1"):
-        raise AppError(ErrorCode.CATEGORY_NOT_FOUND)
-    await cache.invalidate(cache.CATEGORY_TREE_KEY)

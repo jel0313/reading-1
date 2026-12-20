@@ -1,32 +1,26 @@
 """
-Redis を使ったレート制限（スライディングウィンドウ・ソート済みセット方式）。
+レート制限（スライディングウィンドウ・プロセス内メモリ）。
 
-  ZADD   key now now        ... アクセス時刻を記録（スコア=時刻）
-  ZREMRANGEBYSCORE key 0 now-window ... ウィンドウ外の古い記録を削除
-  ZCARD  key                ... ウィンドウ内の件数
-これを MULTI/EXEC（パイプライン・トランザクション）でまとめて実行する。
-
-サーバーが何台あっても Redis で共有カウントするので、正しく制限できる
-（v1 のメモリ版は台数分だけ制限が緩くなる問題があった）。
+この構成は「API サーバー 1 台・リクエスト/レスポンスのみ」なのでメモリで十分。
+台数を増やす場合はカウントを Redis などに置かないと、台数分だけ制限が緩くなる（EC 版の ec-marketplace ブランチ参照）。
 """
 import time
-import uuid
+from collections import defaultdict, deque
 
 from app.core.errors import AppError, ErrorCode
-from app.infra.redis import get_redis
+
+_hits: dict[str, deque[float]] = defaultdict(deque)
 
 
-async def hit(key: str, limit: int, window_seconds: int) -> None:
-    r = get_redis()
-    now = time.time()
-    rkey = f"rl:{key}"
-    async with r.pipeline(transaction=True) as pipe:
-        pipe.zremrangebyscore(rkey, 0, now - window_seconds)
-        pipe.zadd(rkey, {f"{now}:{uuid.uuid4().hex[:6]}": now})
-        pipe.zcard(rkey)
-        pipe.expire(rkey, window_seconds)
-        _, _, count, _ = await pipe.execute()
-    if count > limit:
-        oldest = await r.zrange(rkey, 0, 0, withscores=True)
-        retry_after = int(window_seconds - (now - oldest[0][1])) + 1 if oldest else window_seconds
-        raise AppError(ErrorCode.RATE_LIMITED, headers={"Retry-After": str(max(retry_after, 1))})
+def hit(key: str, limit: int, window_seconds: int) -> None:
+    now = time.monotonic()
+    q = _hits[key]
+    while q and q[0] <= now - window_seconds:
+        q.popleft()
+    if len(q) >= limit:
+        raise AppError(ErrorCode.RATE_LIMITED, headers={"Retry-After": str(int(window_seconds - (now - q[0])) + 1)})
+    q.append(now)
+
+
+def reset() -> None:
+    _hits.clear()

@@ -1,141 +1,116 @@
 """
 API サーバーのエントリーポイント。 起動: uvicorn app.main:app --reload
 
-  create_app()
-   ├─ lifespan     : DB プール / Redis 接続の作成と破棄
-   ├─ ミドルウェア : request_id・ログ・メトリクス → セキュリティヘッダー → GZip → CORS → TrustedHost → サイズ制限
-   ├─ 例外ハンドラ : すべてのエラーを {"error": {...}} 形式に
-   ├─ ルーター     : /api/v1/... に各モジュールを登録（API バージョニング）
-   └─ 運用         : /health/live, /health/ready, /metrics
+1 つのリクエストは、次の順に通ってレスポンスになる（docs/REQUEST_RESPONSE.md に図解）:
+
+  ① uvicorn          … TCP で受け取った HTTP のバイト列を、ASGI の形（scope/receive/send）にする
+  ② ミドルウェア     … request_id 付与 → セキュリティヘッダー → GZip → CORS → Host 確認 → サイズ制限
+  ③ ルーティング     … メソッド＋パスで関数を選ぶ（/api/v1/nodes/{node_id} など）
+  ④ 依存関数         … DB 接続を借りる → 認証（誰か）→ 認可（権限）
+  ⑤ 入力の検証       … パス・クエリ・ヘッダー・JSON ボディを pydantic で検証（ダメなら 422）
+  ⑥ ルーター関数     … サービス → SQL
+  ⑦ レスポンス整形   … response_model で余計な項目を落として JSON に
+  ⑧ 例外             … どこで AppError が起きても {"error": {...}} の JSON に変換
 """
 import asyncio
 import ipaddress
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 
-from app.api.deps import maintenance_guard
 from app.api.exception_handlers import register_exception_handlers
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
 from app.core.logging import setup_logging
-from app.infra.db import close_pool, create_pool, get_pool
-from app.infra.redis import close_redis, create_redis, get_redis
-from app.infra.tracing import setup_tracing
+from app.db.pool import close_pool, create_pool, get_pool
 from app.middleware.body_size import BodySizeLimitMiddleware
 from app.middleware.request_context import RequestContextMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
-from app.modules import registry  # noqa: F401  イベント購読者・ジョブの登録
 from app.modules.admin.router import router as admin_router
-from app.modules.auth.oauth import mock_idp_router
+from app.modules.alarms.router import router as alarms_router
 from app.modules.auth.router import router as auth_router
-from app.modules.cart.router import router as cart_router
-from app.modules.catalog.router import router as catalog_router
-from app.modules.coupons.router import router as coupons_router
-from app.modules.inventory.router import router as inventory_router
-from app.modules.notifications.router import router as notifications_router
-from app.modules.orders.router import router as orders_router
-from app.modules.payments.router import router as payments_router
-from app.modules.reviews.router import router as reviews_router
-from app.modules.shops.analytics import router as analytics_router
-from app.modules.shops.router import router as shops_router
-from app.modules.users.router import router as users_router
-from app.modules.webhooks.router import router as webhooks_router
+from app.modules.dashboard.router import router as dashboard_router
+from app.modules.facilities.router import router as facilities_router
+from app.modules.links.router import router as links_router
+from app.modules.masks.router import router as masks_router
+from app.modules.nodes.router import router as nodes_router
+from app.modules.telemetry.router import router as telemetry_router
+from app.modules.topology.router import router as topology_router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_pool()
-    create_redis()
+    await create_pool()   # 起動時: DB 接続プールを作る
     yield
-    await close_pool()
-    await close_redis()
+    await close_pool()    # 終了時: 接続を閉じる
 
 
-def build_api_router() -> APIRouter:
-    # /api/v1 に集約。破壊的変更をするときは /api/v2 を新設し、v1 はしばらく残す（API バージョニング）
-    api = APIRouter(prefix="/api/v1", dependencies=[Depends(maintenance_guard)])
-    for r in (auth_router, mock_idp_router, users_router, shops_router, analytics_router, catalog_router, inventory_router,
-              cart_router, coupons_router, orders_router, payments_router, reviews_router, notifications_router,
-              webhooks_router, admin_router):
-        api.include_router(r)
-    return api
+# 機能ごとのルーター（URL とそれを処理する関数の対応表）。/api/v1 の下にまとめて登録する
+API_PREFIX = "/api/v1"
+API_ROUTERS = (auth_router, dashboard_router, facilities_router, nodes_router, links_router, topology_router,
+               telemetry_router, alarms_router, masks_router, admin_router)
 
 
 def create_app() -> FastAPI:
     s = get_settings()
     setup_logging(s.log_level)
     app = FastAPI(
-        title=s.app_name, version="2.0.0", lifespan=lifespan,
+        title=s.app_name, version="3.0.0", lifespan=lifespan,
+        description="携帯網（5G/LTE）の設備・トラフィック・障害を監視する、学習用のネットワーク監視システム API。",
         docs_url=None if s.is_production else "/docs", redoc_url=None if s.is_production else "/redoc",
         openapi_url=None if s.is_production else "/openapi.json",
     )
-
-    # 後から add したものほど外側（リクエストは外→内、レスポンスは内→外の順に通る）
-    app.add_middleware(BodySizeLimitMiddleware, max_bytes=s.max_body_bytes, upload_max_bytes=s.max_upload_bytes + 10_000)
+    # add_middleware は「後から追加したものほど外側」。リクエストは外 → 内、レスポンスは内 → 外の順に通る
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=s.max_body_bytes)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=s.allowed_hosts)
     app.add_middleware(CORSMiddleware, allow_origins=s.cors_origins, allow_credentials=True,
                        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                       allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Request-ID", "Idempotency-Key",
+                       allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Request-ID", "If-Match",
                                       "If-None-Match", "X-API-Key"],
-                       expose_headers=["X-Request-ID", "Retry-After", "ETag", "Idempotent-Replayed"], max_age=600)
-    app.add_middleware(GZipMiddleware, minimum_size=1000)  # 1KB 以上のレスポンスを圧縮
+                       expose_headers=["X-Request-ID", "Retry-After", "ETag", "Location", "X-Total-Count"], max_age=600)
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(SecurityHeadersMiddleware, hsts=s.is_production)
     app.add_middleware(RequestContextMiddleware)
 
     register_exception_handlers(app)
-    app.include_router(build_api_router())
-    app.include_router(ops_router)
 
-    if s.storage_backend == "local":  # 開発用: ローカル保存した画像を配信（本番は S3/CDN から直接配信）
-        Path(s.storage_local_dir).mkdir(parents=True, exist_ok=True)
-        app.mount("/uploads", StaticFiles(directory=s.storage_local_dir), name="uploads")
-
-    setup_tracing(app)
+    api = APIRouter(prefix=API_PREFIX)
+    for r in API_ROUTERS:
+        api.include_router(r)
+    app.include_router(api)
+    app.include_router(ops)
     return app
 
 
 # ---------------------------------------------------------------- 運用エンドポイント
-ops_router = APIRouter(tags=["ops"])
+ops = APIRouter(tags=["ops"])
 
 
-@ops_router.get("/health/live")
+@ops.get("/health/live")
 async def live():
-    """プロセスが生きているか（依存先は見ない）。失敗したらコンテナを再起動する判断に使う。"""
+    """プロセスが生きているか（依存先は見ない）。"""
     return {"status": "ok"}
 
 
-@ops_router.get("/health/ready")
+@ops.get("/health/ready")
 async def ready():
-    """リクエストを受けられるか（DB・Redis に繋がるか）。失敗したらロードバランサが振り分けを止める。"""
-    checks = {}
+    """リクエストを処理できるか（DB に繋がるか）。"""
     try:
         async with asyncio.timeout(2):
             await get_pool().fetchval("SELECT 1")
-        checks["db"] = "ok"
     except Exception:
-        checks["db"] = "fail"
-    try:
-        async with asyncio.timeout(2):
-            await get_redis().ping()
-        checks["redis"] = "ok"
-    except Exception:
-        checks["redis"] = "fail"
-    if "fail" in checks.values():
-        raise AppError(ErrorCode.DEPENDENCY_UNAVAILABLE, details=[checks])
-    return {"status": "ok", **checks}
+        raise AppError(ErrorCode.DB_UNAVAILABLE)
+    return {"status": "ok", "db": "ok"}
 
 
-@ops_router.get("/metrics", include_in_schema=False)
+@ops.get("/metrics", include_in_schema=False)
 async def metrics(request: Request):
-    """Prometheus がスクレイプする。社内の監視サーバー以外からは見せない。"""
+    """Prometheus 形式のメトリクス（監視システム自体の監視）。"""
     allowed = get_settings().metrics_allowed_ips
     if allowed and request.client:
         ip = ipaddress.ip_address(request.client.host)

@@ -1,8 +1,0 @@
-# Prometheus が 15 秒ごとに API の /metrics を取りに行く（Pull 型）
-global:
-  scrape_interval: 15s
-scrape_configs:
-  - job_name: marketplace-api
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["api:8000"]

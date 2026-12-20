@@ -1,106 +1,113 @@
-# reading-1 — FastAPI を「読んで」学ぶ、大規模 EC マーケットプレイス
+# NOC Console — FastAPI 学習用 ネットワーク監視システム
 
-複数の出店者（ショップ）が商品を売る **EC マーケットプレイス** です。
-実務の大規模システムで使われる仕組みを、**ORM を使わず生 SQL** で、すべてのファイルに日本語の解説コメント付きで実装しています。
+携帯網（5G / LTE）の**ノード・リンクの台帳**、**トラフィックの観測**、**障害（アラーム）の管理**、**障害マスク**を行う、
+監視センター向けシステムを模した学習用のアプリケーションです。
+「HTTP リクエストを受けて、処理して、レスポンスを返す」しくみを、実際の業務に近い題材で読めるように作っています。
+
+> 学習用の架空のシステムです。実在する事業者・製品のシステムを再現したものではなく、関係もありません。
+> 以前の EC サイト版は `ec-marketplace` ブランチに残しています。
 
 ```mermaid
 flowchart LR
-    B["ブラウザ"] --> N["Nginx"]
-    N --> F["Next.js<br/>ストア / 出店者 / 管理画面"]
-    N --> A["FastAPI<br/>API 103 本"]
-    A --> P[("PostgreSQL")]
-    A --> R[("Redis")]
-    A --> S[("MinIO")]
-    W["Worker<br/>ジョブ・Outbox"] --> P
-    W --> M["Mailpit"]
-    A -.-> PR["Prometheus"]
-    A -.-> J["Jaeger"]
+    OP[オペレーター<br/>ブラウザ] -- 画面 --> FE[監視コンソール<br/>Next.js]
+    FE -- "REST API（JWT）" --> API[FastAPI]
+    COL[収集装置・EMS<br/>シミュレーター] -- "REST API（API キー）" --> API
+    API -- 生の SQL --> DB[(PostgreSQL)]
 ```
 
-## 📚 ドキュメント
+## できること
 
-| ファイル | 内容 |
-|---|---|
-| **[docs/LEARNING.md](docs/LEARNING.md)** | 学ぶべきことのチェックリスト（どのファイルを読めばいいか付き）・読む順番・改造課題 |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 図解：全体構成・購入フロー・在庫・状態遷移・認証・認可・イベント駆動・ER 図・ライブラリ一覧 |
-| [docs/API_ENDPOINTS.md](docs/API_ENDPOINTS.md) | API 一覧（自動生成） |
-| [docs/ERROR_CODES.md](docs/ERROR_CODES.md) | エラーコード一覧（自動生成） |
-| [docs/PRODUCTION.md](docs/PRODUCTION.md) | 本番運用チェックリスト |
-
-## 機能
-
-| 分野 | 実装しているもの |
-|---|---|
-| **EC** | 商品（バリエーション・画像）・カテゴリ（木構造）・検索（あいまい検索・ファセット）・カート・クーポン・複数ショップ同時購入（ショップごとに注文分割）・決済（MockPay）・発送・返金・レビュー・売上分析・CSV 出力 |
-| **DB（生 SQL）** | トランザクション・行ロック・`SKIP LOCKED`・楽観的ロック・再帰 CTE・ウィンドウ関数・`json_agg`・`UNNEST` 一括更新・キーセットページング・pg_trgm・部分インデックス |
-| **同時実行** | 在庫の売り越し防止（5 人同時注文で成功 1 人をテストで確認）・デッドロック防止・冪等キー（二重注文防止） |
-| **認証** | JWT + リフレッシュトークン（ローテーション・再利用検知）・メール認証・パスワードリセット・**2 段階認証（TOTP）**・**OAuth + PKCE**・セッション管理・アカウントロック・**API キー** |
-| **認可** | マルチテナント（ショップ単位のデータ分離）・RBAC（owner / manager / staff + admin / support）・API キーの scope |
-| **非同期・連携** | Transactional Outbox・ジョブキュー（指数バックオフ・デッドレター）・**WebSocket** リアルタイム通知（Redis Pub/Sub）・メール（Mailpit）・**署名付き Webhook 送受信** |
-| **セキュリティ** | セキュリティヘッダー・CSP・CSRF・SSRF 対策・HMAC 署名検証・アップロード検証・レート制限（Redis + Nginx）・監査ログ |
-| **運用・観測** | 構造化ログ・Prometheus・OpenTelemetry（Jaeger）・ヘルスチェック・機能フラグ・メンテナンスモード・グレースフルシャットダウン・CI |
-| **エラー** | 70 種類以上のエラーコード・全エラー共通形式・request_id で追跡 |
-| **テスト** | 実 PostgreSQL / Redis を使うテスト 59 件（並行注文・冪等性・署名・SSRF・WebSocket など） |
+| 機能 | 内容 | 主な API |
+|---|---|---|
+| 設備の台帳（CRUD） | エリア・局舎・ノード（AMF / UPF / ルーター / CU / DU / RU / gNB / eNB …）・インターフェース・リンク | `/areas` `/sites` `/nodes` `/links` |
+| リンクの登録ルール | 種別ごとにつなげる装置の組み合わせを検証（例: フロントホールは RU → DU だけ） | `POST /links` |
+| トポロジー | 上流経路・影響範囲（このノードが止まったら？）・最短経路 | `/topology` `/nodes/{id}/upstream` `/nodes/{id}/impact` |
+| トラフィック観測 | 収集装置から一括取り込み（冪等）・時系列の集計・95 パーセンタイル・使用率ランキング | `/telemetry/*` `/links/{id}/traffic` |
+| アラーム | 発報・集約・確認・復旧・コメント・CSV 出力。しきい値超過で自動発報・自動復旧 | `/alarms` |
+| 根本原因の抑止 | 上流の障害による「派生」アラームを自動で隠す（冗長構成を考慮） | `/alarms` |
+| 障害マスク | 計画工事中のアラームを範囲・期間・種別で隠す。作成前にプレビュー | `/masks` |
+| 稼働状態 | アラームとトポロジーから 正常 / 劣化 / 停止 / 圏外 を計算 | 各一覧の `oper_state` |
+| ダッシュボード | 重要度別の件数・設備の状態・24 時間の発生件数 | `/dashboard` |
+| 管理 | 利用者・ロール・API キー・しきい値・監査ログ | `/admin/*` `/thresholds` |
 
 ## 起動
 
-### Docker Compose（おすすめ）
+### Docker で（いちばん簡単）
 
 ```bash
-docker compose up --build
-docker compose exec api python -m scripts.seed   # サンプルデータ
+docker compose up --build -d
+docker compose exec api python -m scripts.seed          # サンプルデータ（46 台・76 本・24 時間分の観測データ）
+docker compose --profile sim up -d simulator            # 60 秒ごとにデータを送るシミュレーター（任意）
 ```
 
-| URL | 内容 |
-|---|---|
-| http://localhost | ストア（ここから使う） |
-| http://localhost/docs | API 仕様書（Swagger UI） |
-| http://localhost:8025 | Mailpit（確認メール・注文メールが届く） |
-| http://localhost:9001 | MinIO コンソール（minioadmin / minioadmin） |
-| http://localhost:9090 | Prometheus |
-| http://localhost:16686 | Jaeger（トレース） |
+- 監視コンソール: http://localhost:3000
+- API 仕様書（Swagger UI）: http://localhost:8000/docs
 
-サンプルユーザー（パスワードはすべて `Password123`）:
-
-| メール | 役割 |
-|---|---|
-| `carol@example.com` | 購入者（住所登録済み。クーポン `WELCOME10` が使える） |
-| `alice@example.com` | ショップ「Alice Apparel」のオーナー |
-| `bob@example.com` | 「Bob Foods」のオーナー ＋ Alice Apparel のスタッフ |
-| `admin@example.com` | プラットフォーム管理者 |
-
-**試してほしい流れ**: carol で購入 → MockPay で支払い → 別ブラウザの alice に**リアルタイム通知** → alice が発送 → carol に通知 → 配達完了後に carol がレビュー。
-
-### ローカルで個別に起動
+### ローカルで
 
 ```bash
-# 前提: PostgreSQL と Redis が起動している
+# PostgreSQL 16 を用意して noc / noc_test データベースを作っておく
 cd backend
 pip install -r requirements-dev.txt
 cp .env.example .env
-python -m app.infra.migrate && python -m scripts.seed
-uvicorn app.main:app --reload          # API      http://localhost:8000/docs
-python -m app.worker                   # ワーカー（別ターミナル）
-pytest                                 # テスト（DB: shop_test, Redis: 15 番）
+python -m app.db.migrate         # 表を作る
+python -m scripts.seed           # サンプルデータ
+uvicorn app.main:app --reload    # http://localhost:8000
 
 cd ../frontend
-npm install
-NEXT_PUBLIC_WS_URL=ws://localhost:8000 npm run dev   # http://localhost:3000
+npm ci
+npm run dev                      # http://localhost:3000
+
+# 別のターミナルで（任意）: リクエストとレスポンスを 1 行ずつ表示しながら送り続ける
+cd backend && python -m scripts.simulate --interval 10 --verbose
 ```
+
+### ログイン（シードの利用者・パスワードはすべて `Password123`）
+
+| メール | ロール | できること |
+|---|---|---|
+| `viewer@example.com` | 閲覧 | 見るだけ |
+| `operator@example.com` | 監視オペレーター | アラームの確認・復旧・コメント、障害マスク |
+| `engineer@example.com` | 設備担当 | ＋ ノード・リンクの登録・変更 |
+| `admin@example.com` | 管理者 | ＋ 利用者・API キー・しきい値・監査ログ |
+
+シミュレーター用の API キーは開発専用の固定値です（`scripts/seed.py` の `DEFAULT_SIM_KEY`。本番では使えません）。
+
+## テスト
+
+```bash
+cd backend
+ruff check app tests scripts
+pytest -q                        # 本物の PostgreSQL（noc_test）に対して 42 件
+
+cd ../frontend
+npm run typecheck && npm run build
+```
+
+## ドキュメント
+
+| ファイル | 内容 |
+|---|---|
+| [docs/REQUEST_RESPONSE.md](docs/REQUEST_RESPONSE.md) | **最初に読む**: 1 本のリクエストがどのファイルを通ってレスポンスになるか（実際の HTTP のやり取りつき） |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 構成・ネットワークのモデル・アラーム処理・稼働状態の計算・認証・表の関係（図） |
+| [docs/LEARNING.md](docs/LEARNING.md) | 学ぶことのチェックリスト（項目ごとに読むファイル付き）と練習問題 |
+| [docs/API_ENDPOINTS.md](docs/API_ENDPOINTS.md) | 全エンドポイントと、それを処理する関数（自動生成） |
+| [docs/ERROR_CODES.md](docs/ERROR_CODES.md) | エラーコードとステータスの一覧（自動生成） |
+
+ドキュメントの自動生成: `cd backend && python -m scripts.gen_docs`
 
 ## ディレクトリ
 
-```
-backend/app/
-  main.py               API の組み立て        worker.py  ワーカー
-  core/                 設定・エラーコード・暗号・権限
-  infra/                DB・Redis・キャッシュ・ジョブ・Outbox・ストレージ・メール・メトリクス・冪等キー
-    migrations/         テーブル定義（SQL・コメントで設計意図を説明）
-  api/                  認証/認可の依存関数・例外ハンドラ・ページング・SQL ヘルパー
-  middleware/           request_id・セキュリティヘッダー・サイズ制限
-  modules/              業務ごと: auth users shops catalog inventory cart coupons orders payments reviews notifications webhooks admin
-backend/tests/          仕様書として読めるテスト
-frontend/app/           ストア / 出店者（seller）/ 管理（admin）の画面
-infra/                  nginx.conf・prometheus.yml
-.github/workflows/      CI
+```text
+backend/
+  app/main.py            入口（ミドルウェア・ルーターの登録）
+  app/api/               認証の依存関係・ETag・ページング・エラー変換
+  app/modules/<機能>/     router.py（URL と処理）・schemas.py（入出力の型）・service.py / repo.py（業務と SQL）
+  app/db/migrations/     表・ビュー・関数・トリガーの SQL
+  scripts/               seed.py（サンプルデータ）・simulate.py（API を呼ぶ側）・gen_docs.py
+  tests/                 pytest
+frontend/
+  lib/api.ts             API クライアント（全リクエストがここを通る）
+  app/<画面>/page.tsx      画面
+  components/            表示部品・SVG のグラフ
 ```

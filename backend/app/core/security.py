@@ -6,29 +6,18 @@
 | hash_password / verify_password | パスワード保存・照合 | bcrypt（遅いハッシュ） |
 | validate_password_policy | パスワード強度チェック | 正規表現 |
 | create_access_token / decode_access_token | アクセストークン | PyJWT |
-| create_mfa_token / decode_mfa_token | 2FA 途中の一時トークン | PyJWT |
-| generate_token / hash_token | リフレッシュ・メール認証などの不透明トークン | secrets, hashlib(SHA-256) |
-| encrypt / decrypt | 後で元に戻す必要がある秘密（TOTP 鍵・Webhook 鍵）| AES-256-GCM (cryptography) |
-| sign_payload / verify_signature | Webhook の HMAC 署名 | hmac, hashlib |
+| generate_token / hash_token | リフレッシュトークン・API キー | secrets, hashlib(SHA-256) |
 
-【ハッシュと暗号化の使い分け】
-- 元の値が「二度と要らない」→ ハッシュ（パスワード・トークン）
-- 元の値が「後で必要」→ 暗号化（TOTP の秘密鍵は検証のたびに必要）
 """
-import base64
 import hashlib
-import hmac
-import os
 import re
 import secrets
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import bcrypt
 import jwt
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
@@ -121,16 +110,6 @@ def decode_access_token(token: str) -> dict[str, Any]:
     return _jwt_decode(token, "access")
 
 
-def create_mfa_token(user_id: int) -> str:
-    """パスワードは正しかったが 2FA コード待ち、という「途中状態」を表す短命トークン。"""
-    return _jwt_encode({"sub": str(user_id), "type": "mfa"},
-                       timedelta(minutes=get_settings().mfa_token_expire_minutes))
-
-
-def decode_mfa_token(token: str) -> int:
-    return int(_jwt_decode(token, "mfa")["sub"])
-
-
 # ---------------------------------------------------------------- 不透明トークン
 def generate_token(nbytes: int = 32) -> str:
     return secrets.token_urlsafe(nbytes)
@@ -138,48 +117,3 @@ def generate_token(nbytes: int = 32) -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
-
-
-# ---------------------------------------------------------------- 暗号化 (AES-GCM)
-def _aes() -> AESGCM:
-    return AESGCM(bytes.fromhex(get_settings().encryption_key))
-
-
-def encrypt(plaintext: str) -> str:
-    """AES-256-GCM: 暗号化＋改ざん検知。nonce(12バイト) は毎回ランダムに作り、暗号文の前に付けて保存する。"""
-    nonce = os.urandom(12)
-    ct = _aes().encrypt(nonce, plaintext.encode(), None)
-    return base64.b64encode(nonce + ct).decode()
-
-
-def decrypt(token: str) -> str:
-    raw = base64.b64decode(token)
-    return _aes().decrypt(raw[:12], raw[12:], None).decode()
-
-
-# ---------------------------------------------------------------- HMAC 署名 (Webhook)
-def sign_payload(secret: str, body: bytes, timestamp: int | None = None) -> str:
-    """
-    Stripe 方式の署名ヘッダー: "t=<unix秒>,v1=<hex>"
-    署名対象に timestamp を含めることで、古いリクエストの再送（リプレイ攻撃）を拒否できる。
-    """
-    ts = timestamp or int(time.time())
-    mac = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    return f"t={ts},v1={mac}"
-
-
-def verify_signature(secret: str, body: bytes, header: str | None, tolerance_seconds: int = 300) -> None:
-    if not header:
-        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)
-    try:
-        parts = dict(p.split("=", 1) for p in header.split(","))
-        ts = int(parts["t"])
-        sig = parts["v1"]
-    except (ValueError, KeyError):
-        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)
-    if abs(time.time() - ts) > tolerance_seconds:
-        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID, "署名の有効期限が切れています。")
-    expected = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    # == ではなく compare_digest（定数時間比較）。== だと一致する文字数で処理時間が変わり、推測される
-    if not hmac.compare_digest(expected, sig):
-        raise AppError(ErrorCode.WEBHOOK_SIGNATURE_INVALID)

@@ -1,5 +1,4 @@
 -r requirements.txt
 pytest==9.1.1
 pytest-asyncio==1.5.0
-httpx-ws==0.10.0             # WebSocket のテスト
-ruff==0.17.8                 # Lint / フォーマッタ
+ruff==0.17.8                 # Lint（バグの元・危ない書き方を検出）

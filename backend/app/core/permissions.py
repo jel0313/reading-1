@@ -1,45 +1,41 @@
 """
-権限（パーミッション）の定義。
+権限（RBAC: ロール → パーミッション）。
 
-【RBAC（Role-Based Access Control）】
-  ユーザー ──(所属)──> ロール ──(持つ)──> パーミッション
-- コードでは「ロール名」ではなく「パーミッション」でチェックする。
-  例) if role == "manager"  ❌ → ロールが増えるたびに全箇所の修正が必要
-      require("product:write") ✅ → ロールと権限の対応表だけ直せばよい
-- API キーは「scopes」として、パーミッションの一部だけを持たせる（最小権限の原則）。
+コードでは「ロール名」ではなく「パーミッション」でチェックする:
+  ❌ if user.role == "operator"   → ロールが増えるたびに全箇所を直すことになる
+  ✅ require(Perm.ALARM_OPERATE)  → 対応表(ROLE_PERMISSIONS)だけ直せばよい
+
+| 権限               | viewer | operator | engineer | admin |
+|--------------------|:-----:|:--------:|:--------:|:-----:|
+| read               |  ✅   |    ✅    |    ✅    |  ✅   |
+| alarm:operate      |       |    ✅    |    ✅    |  ✅   |  確認(ACK)・復旧・コメント・手動発報
+| mask:write         |       |    ✅    |    ✅    |  ✅   |  障害マスクの登録・取消
+| facility:write     |       |          |    ✅    |  ✅   |  エリア・局舎・ノード・リンクの登録/変更/削除
+| threshold:write    |       |          |          |  ✅   |
+| user:manage        |       |          |          |  ✅   |  利用者・API キー
+| telemetry:ingest   |  API キー専用（収集装置）                   |
+| alarm:ingest       |  API キー専用（EMS / NMS からのアラーム）    |
 """
 from enum import Enum
 
 
 class Perm(str, Enum):
-    SHOP_UPDATE = "shop:update"
-    MEMBER_MANAGE = "member:manage"
-    PRODUCT_READ = "product:read"
-    PRODUCT_WRITE = "product:write"
-    INVENTORY_WRITE = "inventory:write"
-    ORDER_READ = "order:read"
-    ORDER_FULFILL = "order:fulfill"
-    ORDER_REFUND = "order:refund"
-    COUPON_MANAGE = "coupon:manage"
-    WEBHOOK_MANAGE = "webhook:manage"
-    APIKEY_MANAGE = "apikey:manage"
-    ANALYTICS_READ = "analytics:read"
+    READ = "read"
+    ALARM_OPERATE = "alarm:operate"
+    MASK_WRITE = "mask:write"
+    FACILITY_WRITE = "facility:write"
+    THRESHOLD_WRITE = "threshold:write"
+    USER_MANAGE = "user:manage"
+    TELEMETRY_INGEST = "telemetry:ingest"
+    ALARM_INGEST = "alarm:ingest"
 
 
-ALL = set(Perm)
-
-# ショップ内ロール → パーミッション
-SHOP_ROLE_PERMISSIONS: dict[str, set[Perm]] = {
-    "owner": ALL,
-    "manager": ALL - {Perm.MEMBER_MANAGE, Perm.APIKEY_MANAGE, Perm.SHOP_UPDATE},
-    "staff": {Perm.PRODUCT_READ, Perm.PRODUCT_WRITE, Perm.INVENTORY_WRITE, Perm.ORDER_READ, Perm.ORDER_FULFILL},
+ROLE_PERMISSIONS: dict[str, set[Perm]] = {
+    "viewer": {Perm.READ},
+    "operator": {Perm.READ, Perm.ALARM_OPERATE, Perm.MASK_WRITE},
+    "engineer": {Perm.READ, Perm.ALARM_OPERATE, Perm.MASK_WRITE, Perm.FACILITY_WRITE},
+    "admin": {Perm.READ, Perm.ALARM_OPERATE, Perm.MASK_WRITE, Perm.FACILITY_WRITE, Perm.THRESHOLD_WRITE, Perm.USER_MANAGE},
 }
 
-# API キーに付与してよい scope（返金やメンバー管理など危険な操作は API キーには許可しない）
-API_KEY_ALLOWED_SCOPES: set[Perm] = {
-    Perm.PRODUCT_READ, Perm.PRODUCT_WRITE, Perm.INVENTORY_WRITE, Perm.ORDER_READ, Perm.ORDER_FULFILL,
-}
-
-
-def permissions_for_shop_role(role: str | None) -> set[Perm]:
-    return SHOP_ROLE_PERMISSIONS.get(role or "", set())
+# API キーに付与できる scope（機械に人の操作をさせない）
+API_KEY_SCOPES: set[Perm] = {Perm.READ, Perm.TELEMETRY_INGEST, Perm.ALARM_INGEST}

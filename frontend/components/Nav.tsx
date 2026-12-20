@@ -1,47 +1,34 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { useAuth } from "@/lib/auth-context";
-import { useNotifications } from "@/lib/notifications";
+
+const ROLE: Record<string, string> = { viewer: "閲覧", operator: "監視オペレーター", engineer: "設備担当", admin: "管理者" };
 
 export function Nav() {
-  const { user, logout } = useAuth();
-  const { unread, latest, connected } = useNotifications();
-  const [toast, setToast] = useState<string | null>(null);
-
-  // 新しい通知が WebSocket で届いたらトーストを数秒表示
-  useEffect(() => {
-    if (!latest) return;
-    setToast(latest.title);
-    const t = setTimeout(() => setToast(null), 4000);
-    return () => clearTimeout(t);
-  }, [latest]);
-
+  const { user, logout, can } = useAuth();
+  const path = usePathname();
+  if (!user) return null;
+  const items: [string, string, boolean][] = [
+    ["/", "ダッシュボード", true],
+    ["/alarms", "アラーム", true],
+    ["/topology", "トポロジー", true],
+    ["/nodes", "ノード", true],
+    ["/links", "リンク", true],
+    ["/masks", "障害マスク", true],
+    ["/facilities", "エリア・局舎", true],
+    ["/admin", "管理", can("user:manage") || can("threshold:write")],
+  ];
   return (
     <header className="nav">
-      <Link href="/" className="brand">Marketplace</Link>
+      <Link href="/" className="brand">NOC Console<small>学習用ネットワーク監視</small></Link>
       <nav className="nav-links">
-        {user ? (
-          <>
-            <Link href="/cart">カート</Link>
-            <Link href="/orders">注文履歴</Link>
-            <Link href="/seller">出店者</Link>
-            {(user.role === "admin" || user.role === "support") && <Link href="/admin">管理</Link>}
-            <Link href="/notifications" className="bell" title={connected ? "リアルタイム接続中" : "未接続"}>
-              通知{unread > 0 && <span className="count">{unread}</span>}
-              <span className={connected ? "dot on" : "dot"} />
-            </Link>
-            <Link href="/account">{user.display_name}</Link>
-            <button className="link" onClick={logout}>ログアウト</button>
-          </>
-        ) : (
-          <>
-            <Link href="/login">ログイン</Link>
-            <Link href="/register" className="btn small">新規登録</Link>
-          </>
-        )}
+        {items.filter(([, , show]) => show).map(([href, label]) => (
+          <Link key={href} href={href} className={(href === "/" ? path === "/" : path.startsWith(href)) ? "active" : ""}>{label}</Link>
+        ))}
+        <span className="who">{user.display_name}（{ROLE[user.role]}）</span>
+        <button className="secondary small" onClick={logout}>ログアウト</button>
       </nav>
-      {toast && <div className="toast" role="status">🔔 {toast}</div>}
     </header>
   );
 }

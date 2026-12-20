@@ -12,3 +12,6 @@ node_modules/
 out/
 next-env.d.ts
 *.tsbuildinfo
+# データベース・キャッシュのダンプ（テストで生成されることがある）
+dump.rdb
+.ruff_cache/

@@ -12,7 +12,6 @@ async def audit(
     *,
     actor_id: int | None,
     actor_type: str = "user",
-    shop_id: int | None = None,
     target_type: str | None = None,
     target_id: Any = None,
     ip: str | None = None,
@@ -20,9 +19,9 @@ async def audit(
 ) -> None:
     await conn.execute(
         """
-        INSERT INTO audit_logs (actor_id, actor_type, shop_id, action, target_type, target_id, ip_address, request_id, detail)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO audit_logs (actor_id, actor_type, action, target_type, target_id, ip_address, request_id, detail)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         """,
-        actor_id, actor_type, shop_id, action, target_type,
+        actor_id, actor_type, action, target_type,
         None if target_id is None else str(target_id), ip, get_request_id(), detail or {},
     )

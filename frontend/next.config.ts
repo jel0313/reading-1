@@ -21,9 +21,9 @@ const csp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: http://localhost:9000",
-  `connect-src 'self' ${process.env.NEXT_PUBLIC_WS_URL ?? ""}`, // fetch / WebSocket の接続先を限定
-  "frame-ancestors 'none'",
+  "img-src 'self' data: blob:",
+  "connect-src 'self'",          // fetch の接続先は同じオリジン（/api → プロキシ）だけ
+  "frame-ancestors 'none'",      // 他サイトの iframe に埋め込ませない（クリックジャッキング対策）
   "base-uri 'self'",
   "form-action 'self'",
 ].join("; ");
@@ -31,8 +31,7 @@ const csp = [
 const nextConfig: NextConfig = {
   poweredByHeader: false, // "X-Powered-By: Next.js" を出さない
   async rewrites() {
-    return [{ source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` },
-      { source: "/uploads/:path*", destination: `${BACKEND_URL}/uploads/:path*` }];
+    return [{ source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` }];
   },
   async headers() {
     return [

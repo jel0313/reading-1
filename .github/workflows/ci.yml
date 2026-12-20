@@ -9,18 +9,14 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
-    # テスト用に本物の PostgreSQL と Redis をサービスコンテナで起動する
+    # テスト用に本物の PostgreSQL をサービスコンテナで起動する（モックではなく実際の SQL を検証する）
     services:
       postgres:
         image: postgres:16
-        env: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: shop_test }
+        env: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: noc_test }
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U app" --health-interval 2s --health-timeout 3s --health-retries 30
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 30
     defaults:
       run: { working-directory: backend }
     steps:
@@ -28,12 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements-dev.txt }
       - run: pip install -r requirements-dev.txt
-      - name: Lint (ruff: バグの元・セキュリティ上危ない書き方を検出)
-        run: ruff check app tests
+      - name: Lint (ruff)
+        run: ruff check app tests scripts
       - name: Test
         env:
-          TEST_DATABASE_URL: postgresql://app:app@localhost:5432/shop_test
-          TEST_REDIS_URL: redis://localhost:6379/15
+          TEST_DATABASE_URL: postgresql://app:app@localhost:5432/noc_test
         run: pytest -q -p no:logging
 
   frontend:

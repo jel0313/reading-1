@@ -1,10 +1,10 @@
 /**
- * API クライアント（フロントエンドで一番大事なファイル）。
+ * API クライアント（フロントエンドで一番大事なファイル）。画面からの「リクエスト → レスポンス」はすべてここを通る。
  *
- * - アクセストークン: メモリ（変数）に保持。localStorage には置かない（XSS で盗まれると永続的に悪用されるため）
- * - リフレッシュトークン: httpOnly Cookie（JS から読めない）。期限切れ時に自動で /auth/refresh を呼ぶ
+ * - アクセストークン: メモリ（変数）に保持。localStorage には置かない（XSS で盗まれると悪用され続けるため）
+ * - リフレッシュトークン: httpOnly Cookie（JS から読めない）。401 になったら自動で /auth/refresh を呼んで再試行
  * - エラー: サーバーの {"error": {code, message, details, request_id}} を ApiError に変換。画面は err.code で分岐する
- * - 冪等キー: 注文確定などは newIdempotencyKey() で作ったキーを付けて送る
+ * - ETag: apiWithEtag() は応答の ETag ヘッダーも返す。更新時に If-Match に入れて送る（楽観ロック）
  */
 
 export type ApiErrorBody = { code: string; message: string; details?: Array<Record<string, unknown>>; request_id: string };
@@ -27,10 +27,9 @@ let refreshPromise: Promise<boolean> | null = null;
 let onSessionExpired: (() => void) | null = null;
 
 export const setAccessToken = (t: string | null) => (accessToken = t);
-export const getAccessToken = () => accessToken;
 export const setOnSessionExpired = (fn: () => void) => (onSessionExpired = fn);
-export const newIdempotencyKey = () => crypto.randomUUID();
 
+// Cookie を使う API（/auth/refresh など）に付ける。他サイトのフォームからは付けられないヘッダー＝CSRF 対策
 const CSRF = { "X-Requested-With": "XMLHttpRequest" };
 
 async function toError(res: Response): Promise<ApiError> {
@@ -42,7 +41,7 @@ async function toError(res: Response): Promise<ApiError> {
   }
 }
 
-/** 同時に複数の API が 401 になっても、refresh は 1 回だけ実行する */
+/** 同時に複数の API が 401 になっても、refresh は 1 回だけ実行する（Promise を共有） */
 export function refreshAccessToken(): Promise<boolean> {
   if (!refreshPromise) {
     refreshPromise = (async () => {
@@ -61,19 +60,20 @@ export function refreshAccessToken(): Promise<boolean> {
   return refreshPromise;
 }
 
-type Opts = {
-  method?: string;
-  body?: unknown;
-  form?: FormData;
-  query?: Record<string, string | number | boolean | undefined | null>;
-  headers?: Record<string, string>;
-};
+export type Query = Record<string, string | number | boolean | undefined | null>;
+type Opts = { method?: string; body?: unknown; query?: Query; headers?: Record<string, string> };
+type Raw<T> = { data: T; status: number; headers: Headers };
 
-export async function api<T>(path: string, opts: Opts = {}, retried = false): Promise<T> {
+async function request<T>(path: string, opts: Opts = {}, retried = false): Promise<Raw<T>> {
   const url = new URL(BASE + path, window.location.origin);
   for (const [k, v] of Object.entries(opts.query ?? {})) {
-    if (v !== undefined && v !== null && v !== "" && v !== false) url.searchParams.set(k, String(v));
+    // 未指定（undefined / null / 空文字）は送らない。false は送る（既定値が true の項目を false にできるように）
+    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   }
+  // 再読み込み直後はトークン（メモリ上）が空。React は子の useEffect を親より先に実行するので、
+  // 各画面のデータ取得が AuthProvider のセッション復元より先に走る。そのまま送ると必ず 401 → 復元 → 再送の
+  // 無駄な往復になるため、先に Cookie からセッションを復元する（同時に呼ばれても refresh は 1 回だけ）
+  if (!accessToken && !path.startsWith("/auth/")) await refreshAccessToken();
   const headers: Record<string, string> = { ...CSRF, ...opts.headers };
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
@@ -83,26 +83,46 @@ export async function api<T>(path: string, opts: Opts = {}, retried = false): Pr
     res = await fetch(url, {
       method: opts.method ?? "GET",
       headers,
-      body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       credentials: "same-origin",
+      cache: "no-store",
     });
   } catch {
     throw new ApiError(0, "NETWORK_ERROR", "サーバーと通信できませんでした。");
   }
-  if (res.ok) return (res.status === 204 ? undefined : await res.json()) as T;
-
+  if (res.ok) {
+    const data = (res.status === 204 ? undefined : await res.json()) as T;
+    return { data, status: res.status, headers: res.headers };
+  }
   const err = await toError(res);
   if (res.status === 401 && !retried && ["AUTH_TOKEN_EXPIRED", "AUTH_NOT_AUTHENTICATED"].includes(err.code)) {
-    if (await refreshAccessToken()) return api<T>(path, opts, true);
+    if (await refreshAccessToken()) return request<T>(path, opts, true);
     onSessionExpired?.();
   }
   throw err;
 }
 
-/** CSV などファイルのダウンロード（Authorization ヘッダーが必要なので <a href> ではなく fetch で取る） */
-export async function download(path: string, query: Record<string, string>, filename: string) {
+export async function api<T>(path: string, opts: Opts = {}): Promise<T> {
+  return (await request<T>(path, opts)).data;
+}
+
+/** 一覧 API 用: 本文と X-Total-Count（全件数ヘッダー）を返す */
+export async function apiWithTotal<T>(path: string, opts: Opts = {}): Promise<{ data: T; total: number | null }> {
+  const r = await request<T>(path, opts);
+  const t = r.headers.get("X-Total-Count");
+  return { data: r.data, total: t === null ? null : Number(t) };
+}
+
+/** 詳細 API 用: 本文と ETag を返す。更新時は { "If-Match": etag } を付けて送る */
+export async function apiWithEtag<T>(path: string, opts: Opts = {}): Promise<{ data: T; etag: string | null; status: number }> {
+  const r = await request<T>(path, opts);
+  return { data: r.data, etag: r.headers.get("ETag"), status: r.status };
+}
+
+/** CSV ダウンロード（Authorization ヘッダーが必要なので <a href> ではなく fetch で取る） */
+export async function download(path: string, query: Query, filename: string) {
   const url = new URL(BASE + path, window.location.origin);
-  Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
+  Object.entries(query).forEach(([k, v]) => v !== undefined && v !== null && v !== "" && url.searchParams.set(k, String(v)));
   const res = await fetch(url, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {} });
   if (!res.ok) throw await toError(res);
   const a = document.createElement("a");
@@ -112,9 +132,8 @@ export async function download(path: string, query: Record<string, string>, file
   URL.revokeObjectURL(a.href);
 }
 
-export type TokenOut = { access_token: string | null; expires_in: number | null; mfa_required: boolean; mfa_token: string | null };
-
-export async function loginRequest(email: string, password: string): Promise<TokenOut> {
+export async function loginRequest(email: string, password: string): Promise<void> {
+  // OAuth2 のパスワードフローの形式（フォーム形式で username / password を送る）
   const res = await fetch(`${BASE}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -122,9 +141,7 @@ export async function loginRequest(email: string, password: string): Promise<Tok
     credentials: "same-origin",
   });
   if (!res.ok) throw await toError(res);
-  const t = (await res.json()) as TokenOut;
-  if (t.access_token) accessToken = t.access_token;
-  return t;
+  accessToken = ((await res.json()) as { access_token: string }).access_token;
 }
 
 export async function logoutRequest() {
@@ -132,51 +149,86 @@ export async function logoutRequest() {
   accessToken = null;
 }
 
-// ---------------------------------------------------------------- 型（backend の schemas と対応）
-export type User = {
-  id: number; email: string; display_name: string; role: "customer" | "support" | "admin";
-  status: string; email_verified_at: string | null; mfa_enabled: boolean; created_at: string;
-};
+// ---------------------------------------------------------------- 型（backend のスキーマと対応）
+export type Role = "viewer" | "operator" | "engineer" | "admin";
+export type Me = { id: number; email: string; display_name: string; role: Role; permissions: string[] };
 export type CursorPage<T> = { items: T[]; next_cursor: string | null };
 export type OffsetPage<T> = { items: T[]; total: number; limit: number; offset: number };
-export type Category = { id: number; name: string; slug: string; children: Category[] };
-export type Variant = {
-  id: number; sku: string; name: string; price: number; compare_at_price: number | null;
-  attributes: Record<string, string>; is_active: boolean; available: number; on_hand: number | null; reserved: number | null;
+
+export type Severity = "critical" | "major" | "minor" | "warning";
+export type OperState = "up" | "degraded" | "down" | "unreachable";
+export type LinkState = "up" | "degraded" | "impacted" | "down";
+export type Layer = "core" | "transport" | "ran";
+
+export type Area = { id: number; code: string; name: string; site_count: number; node_count: number; created_at: string };
+export type Site = {
+  id: number; area_id: number; area_code: string; code: string; name: string; site_type: string; prefecture: string;
+  address: string; latitude: number | null; longitude: number | null; node_count: number;
 };
-export type ProductSummary = {
-  id: number; shop_id: number; shop_name: string; name: string; min_price: number; rating_avg: string;
-  rating_count: number; in_stock: boolean; thumbnail_url: string | null; created_at: string; status?: string;
+export type Interface = {
+  id: number; node_id: number; name: string; speed_mbps: number; description: string;
+  link_id: number | null; link_name: string | null; peer_hostname: string | null;
 };
-export type ProductDetail = {
-  id: number; shop_id: number; shop_name: string; shop_slug: string; category_id: number | null; name: string;
-  description: string; status: "draft" | "published" | "archived"; min_price: number; rating_avg: string; rating_count: number;
-  version: number; variants: Variant[]; images: { id: number; url: string; content_type: string; sort_order: number }[];
-  created_at: string; updated_at: string;
+export type Node = {
+  id: number; site_id: number; site_code: string; area_id: number; area_code: string; hostname: string; node_type: string;
+  layer: Layer; technology: string; vendor: string; model: string; software_version: string; mgmt_ip: string;
+  admin_state: "in_service" | "maintenance" | "out_of_service"; oper_state: OperState; serial_number: string | null;
+  attributes: Record<string, unknown>; active_alarm_count: number; interface_count: number; link_count: number;
+  version: number; created_at: string; updated_at: string;
 };
-export type SearchResult = CursorPage<ProductSummary> & {
-  facets: { categories: { id: number; name: string; count: number }[]; price_min: number | null; price_max: number | null; total: number } | null;
+export type NodeDetail = Node & {
+  interfaces: Interface[];
+  latest_kpi: { ts: string; cpu_pct: string | null; mem_pct: string | null; temperature_c: string | null; active_ues: number | null; prb_util_pct: string | null } | null;
 };
-export type CartLine = {
-  variant_id: number; quantity: number; sku: string; variant_name: string; product_id: number; product_name: string;
-  price: number; line_total: number; available: number; purchasable: boolean; warning: string | null;
+export type Link = {
+  id: number; name: string; link_type: string; a_node_id: number; a_hostname: string; a_interface: string;
+  z_node_id: number; z_hostname: string; z_interface: string; capacity_mbps: number; admin_state: string;
+  oper_state: LinkState; redundancy_group: string | null; description: string; in_bps: number | null; out_bps: number | null;
+  utilization_pct: number | null; last_sample_at: string | null; active_alarm_count: number; version: number;
 };
-export type Cart = { groups: { shop_id: number; shop_name: string; lines: CartLine[]; subtotal: number }[]; item_count: number; subtotal: number; has_problems: boolean };
-export type Address = {
-  id: number; name: string; postal_code: string; prefecture: string; city: string; line1: string; line2: string; phone: string; is_default: boolean;
+export type Alarm = {
+  id: number; node_id: number | null; link_id: number | null; source_type: "node" | "link"; source_name: string;
+  site_code: string; area_code: string; alarm_type: string; type_description: string; is_root_cause: boolean; severity: Severity; state: "active" | "cleared"; origin: string; message: string;
+  first_seen_at: string; last_seen_at: string; occurrence_count: number; acknowledged_at: string | null;
+  acknowledged_by_name: string | null; cleared_at: string | null; suppressed_by: number | null; masked: boolean;
+  active_mask_id: number | null; child_count: number;
 };
-export type OrderStatus = "pending_payment" | "paid" | "processing" | "shipped" | "delivered" | "cancelled" | "refunded";
-export type OrderSummary = { id: number; order_number: string; shop_id: number; shop_name: string; status: OrderStatus; total: number; item_count: number; created_at: string };
-export type Order = OrderSummary & {
-  checkout_id: string; user_id: number; subtotal: number; discount: number; shipping_fee: number; tax: number;
-  shipping_address: Record<string, string>; paid_at: string | null; shipped_at: string | null; delivered_at: string | null; cancelled_at: string | null;
-  items: { id: number; product_id: number; product_name: string; variant_name: string; sku: string; unit_price: number; quantity: number; line_total: number }[];
-  history: { from_status: string | null; to_status: string; note: string; created_at: string }[];
-  shipment: { carrier: string; tracking_number: string; shipped_at: string; delivered_at: string | null } | null;
+export type AlarmEvent = { event: string; note: string; actor_name: string | null; created_at: string };
+export type AlarmDetail = Alarm & { events: AlarmEvent[]; root_cause: Alarm | null; children: Alarm[] };
+export type AlarmType = { code: string; description: string; default_severity: Severity; source_type: "node" | "link"; is_root_cause: boolean };
+export type Mask = {
+  id: number; name: string; scope_type: "area" | "site" | "node" | "link"; scope_id: number; scope_name: string;
+  alarm_types: string[] | null; severities: Severity[] | null; starts_at: string; ends_at: string; reason: string;
+  ticket_no: string | null; status: "scheduled" | "active" | "ended" | "cancelled"; created_by_name: string | null;
+  masked_alarm_count: number;
 };
-export type Checkout = { id: string; status: string; total_amount: number; expires_at: string; created_at: string; orders: Order[] };
-export type Shop = {
-  id: number; slug: string; name: string; description: string; status: "pending" | "active" | "suspended";
-  owner_id: number; created_at: string; my_role: "owner" | "manager" | "staff" | null; my_permissions: string[] | null;
+export type MaskPreview = { affected_nodes: number; affected_links: number; active_alarms_to_mask: number; sample_alarms: Alarm[] };
+export type SeriesPoint = {
+  t: string; in_bps_avg: number; in_bps_max: number; out_bps_avg: number; out_bps_max: number;
+  utilization_max_pct: number; errors: number; samples: number;
 };
-export type Notification = { id: number; type: string; title: string; body: string; data: Record<string, unknown>; read_at: string | null; created_at: string };
+export type TrafficSeries = {
+  link_id: number; capacity_mbps: number; bucket: string; points: SeriesPoint[];
+  summary: { samples: number; p95_bps: number | null; max_bps: number | null; avg_bps: number | null; p95_utilization_pct: number | null };
+};
+export type KpiPoint = { t: string; cpu_pct: number | null; mem_pct: number | null; temperature_c: number | null; active_ues: number | null; prb_util_pct: number | null };
+export type Hop = { depth: number; node_id: number; hostname: string; node_type: string; oper_state: OperState; via_link_id: number | null; via_link_name: string | null };
+export type Impact = { node_id: number; hostname: string; impacted_nodes: Hop[]; impacted_by_type: Record<string, number>; protected_nodes: number; estimated_ues: number };
+export type Topology = {
+  nodes: { id: number; hostname: string; node_type: string; layer: Layer; technology: string; site_code: string; area_id: number; admin_state: string; oper_state: OperState; active_alarm_count: number }[];
+  links: { id: number; name: string; link_type: string; a_node_id: number; z_node_id: number; capacity_mbps: number; oper_state: LinkState; utilization_pct: number | null }[];
+};
+type Counts = { actionable: number; unacked: number; masked: number; suppressed: number };
+export type Dashboard = {
+  alarms: Record<Severity, Counts>;
+  nodes: { by_state: Record<OperState, number>; by_layer: Record<string, Record<OperState, number>>; total: number };
+  links: Partial<Record<LinkState, number>>;
+  alarms_per_hour: { hour: string; raised: number; major_or_above: number }[];
+  top_links: { link_id: number; name: string; link_type: string; utilization_pct: number }[];
+  active_masks: number;
+  last_sample_at: string | null;
+};
+export type UserRow = { id: number; email: string; display_name: string; role: Role; is_active: boolean; created_at: string };
+export type ApiKey = { id: number; name: string; prefix: string; scopes: string[]; last_used_at: string | null; revoked_at: string | null; created_at: string };
+export type Threshold = { metric: string; alarm_type: string; warning: number; critical: number; updated_at: string };
+export type AuditLog = { id: number; action: string; actor_type: string; actor_name: string | null; target_type: string | null; target_id: string | null; detail: Record<string, unknown>; ip_address: string | null; request_id: string | null; created_at: string };

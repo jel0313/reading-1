@@ -10,16 +10,15 @@ Prometheus メトリクス。
 ラベルにユーザー ID や URL そのもの（/products/123）を入れると種類が無限に増えてメモリを食い潰す。
 → ルートのテンプレート（/products/{product_id}）を使う。
 """
-from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client import Counter, Histogram
 
 HTTP_REQUESTS = Counter("http_requests_total", "HTTP requests", ["method", "route", "status"])
 HTTP_LATENCY = Histogram(
     "http_request_duration_seconds", "HTTP latency", ["method", "route"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5),
 )
-CACHE_REQUESTS = Counter("cache_requests_total", "Cache lookups", ["result"])
-JOBS_PROCESSED = Counter("jobs_processed_total", "Background jobs", ["type", "result"])
-OUTBOX_PUBLISHED = Counter("outbox_events_published_total", "Outbox events", ["event_type"])
-ORDERS_CREATED = Counter("orders_created_total", "Orders created")
-PAYMENTS = Counter("payments_total", "Payment results", ["result"])
-WS_CONNECTIONS = Gauge("websocket_connections", "Open websocket connections")
+# ---- 監視システム固有のメトリクス（「監視システム自体」も監視する）----
+SAMPLES_INGESTED = Counter("telemetry_samples_ingested_total", "Telemetry samples ingested", ["kind"])
+ALARMS_RAISED = Counter("alarms_raised_total", "Alarms raised", ["alarm_type", "severity", "origin"])
+ALARMS_SUPPRESSED = Counter("alarms_suppressed_total", "Alarms suppressed by root cause")
+ALARMS_MASKED = Counter("alarms_masked_total", "Alarms raised under an active mask")

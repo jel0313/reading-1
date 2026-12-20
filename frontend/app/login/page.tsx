@@ -1,76 +1,44 @@
 "use client";
 /**
- * ログイン画面。2段階に分かれる:
- *   ① メール＋パスワード → 2FA 無効ならログイン完了
- *   ② 2FA 有効なら mfa_token が返る → 認証アプリの 6 桁コード（またはリカバリーコード）を入力
+ * ログイン。POST /auth/login にフォーム形式で送る。
+ * 成功: 200 + アクセストークン（JSON）+ リフレッシュトークン（httpOnly Cookie）
+ * 失敗: 401 AUTH_INVALID_CREDENTIALS / 423 AUTH_ACCOUNT_LOCKED（連続失敗でロック）/ 429（試行回数の制限）
  */
-import { Suspense, useState } from "react";
-import Link from "next/link";
+import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { api, type TokenOut } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { ErrorMessage, useAction } from "@/components/ui";
 
 function LoginForm() {
-  const { login, completeLogin } = useAuth();
+  const { login, user } = useAuth();
   const router = useRouter();
   const expired = useSearchParams().get("expired");
-  const [email, setEmail] = useState("carol@example.com");
-  const [password, setPassword] = useState("Password123");
-  const [mfaToken, setMfaToken] = useState<string | null>(null);
-  const [code, setCode] = useState("");
-  const { error, run, busy } = useAction();
+  const [email, setEmail] = useState("operator@example.com");
+  const [password, setPassword] = useState("");
+  const { error, busy, run } = useAction();
 
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
-    run(async () => {
-      const r = await login(email, password);
-      if (r.mfaToken) setMfaToken(r.mfaToken);
-      else router.push("/");
-    });
-  };
-
-  const submitMfa = (e: React.FormEvent) => {
-    e.preventDefault();
-    run(async () => {
-      const t = await api<TokenOut>("/auth/login/mfa", { method: "POST", body: { mfa_token: mfaToken, code } });
-      await completeLogin(t.access_token!);
-      router.push("/");
-    });
-  };
-
-  const oauth = () => run(async () => {
-    const r = await api<{ authorize_url: string }>("/auth/oauth/mock/start", { query: { redirect_uri: `${location.origin}/oauth/callback` } });
-    window.location.href = r.authorize_url;
-  });
+  useEffect(() => {
+    if (user) router.replace("/");
+  }, [user, router]);
 
   return (
     <div className="card narrow">
-      <h1>ログイン</h1>
+      <h1>NOC Console ログイン</h1>
       {expired && <div className="alert info">セッションの有効期限が切れました。もう一度ログインしてください。</div>}
-      <ErrorMessage error={error} />
-      {!mfaToken ? (
-        <>
-          <form className="stack" onSubmit={submit}>
-            <label>メールアドレス<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required /></label>
-            <label>パスワード<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
-            <button disabled={busy}>ログイン</button>
-          </form>
-          <button className="secondary wide" onClick={oauth}>モック Google でログイン（OAuth + PKCE）</button>
-          <p className="muted small">サンプル: carol（購入者）/ alice・bob（出店者）/ admin（管理者）@example.com、パスワード Password123</p>
-          <p><Link href="/forgot-password">パスワードを忘れた</Link> ・ <Link href="/register">新規登録</Link></p>
-        </>
-      ) : (
-        <form className="stack" onSubmit={submitMfa}>
-          <p>認証アプリに表示されている 6 桁のコード、またはリカバリーコードを入力してください。</p>
-          <input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="one-time-code" inputMode="numeric" autoFocus required />
-          <button disabled={busy}>確認</button>
-        </form>
-      )}
+      <form className="stack" onSubmit={(e) => { e.preventDefault(); run(() => login(email, password)); }}>
+        <label>メールアドレス<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="username" required /></label>
+        <label>パスワード<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required /></label>
+        <ErrorMessage error={error} />
+        <button disabled={busy}>{busy ? "確認中…" : "ログイン"}</button>
+      </form>
+      <p className="muted small">
+        シードの利用者: admin / engineer / operator / viewer @example.com（パスワードは README を参照）。
+        ロールによって使える操作が変わります。
+      </p>
     </div>
   );
 }
 
-export default function Page() {
+export default function LoginPage() {
   return <Suspense><LoginForm /></Suspense>;
 }
